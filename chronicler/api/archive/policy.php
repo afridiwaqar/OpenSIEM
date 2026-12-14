@@ -69,6 +69,11 @@ $db = pdo();
         $sets[] = "updated_by = ?";
         $vals[] = $_SESSION['username'] ?? 'unknown';
 
+        $db->beginTransaction();
+        $db->exec(
+            "INSERT INTO archive_policy (id) VALUES (1) ON CONFLICT (id) DO NOTHING"
+        );
+
         $stmt = $db->prepare(
             "UPDATE archive_policy SET " . implode(', ', $sets) . " WHERE id = 1"
         );
@@ -85,6 +90,7 @@ $db = pdo();
 
         $updated = $db->query("SELECT * FROM archive_policy WHERE id = 1")
                       ->fetch(PDO::FETCH_ASSOC);
+        $db->commit();
         echo json_encode(['ok' => true, 'policy' => $updated]);
 
     } else {
@@ -93,6 +99,9 @@ $db = pdo();
     }
 
 } catch (Exception $e) {
+    if (isset($db) && $db->inTransaction()) {
+        $db->rollBack();
+    }
     http_response_code(500);
     echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
 }

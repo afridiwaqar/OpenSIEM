@@ -54,13 +54,72 @@ $alertsPerHour = safe_query($db, "
 ");
 
 // Messages per hour (24h) from message + calendar
-$messagesPerHour = safe_query($db, "
-  SELECT to_char(date_trunc('hour', (c.date + c.\"time\")), 'YYYY-MM-DD HH24:00') AS h, COUNT(*)::int AS c
-  FROM message m
-  JOIN calendar c ON c.data_id = m.date
-  WHERE (c.date + c.\"time\") >= NOW() - INTERVAL '24 hours'
-  GROUP BY 1 ORDER BY 1
-");
+$since = (new DateTimeImmutable('now', new DateTimeZone('Asia/Karachi')))
+  ->modify('-24 hours')
+  ->format('Y-m-d H:i:s.u');
+
+try {
+  // Bound message.date index scans by matching calendar IDs; retain timestamp filters for exact results.
+  $db->beginTransaction();
+  $db->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+
+  $boundsStmt = $db->prepare("
+    SELECT min(data_id) FILTER (WHERE data_id > 0) AS lo,
+           max(data_id) FILTER (WHERE data_id > 0) AS hi,
+           min(data_id) FILTER (WHERE data_id < 0) AS restored_lo,
+           max(data_id) FILTER (WHERE data_id < 0) AS restored_hi
+    FROM calendar
+    WHERE (date + \"time\") >= CAST(:since AS timestamp)
+  ");
+  $boundsStmt->execute([':since' => $since]);
+  $bounds = $boundsStmt->fetch(PDO::FETCH_ASSOC);
+
+  $lo = $bounds['lo'] !== null ? (int)$bounds['lo'] : 1;
+  $hi = $bounds['hi'] !== null ? (int)$bounds['hi'] : 0;
+  $restoredLo = $bounds['restored_lo'] !== null ? (int)$bounds['restored_lo'] : 0;
+  $restoredHi = $bounds['restored_hi'] !== null ? (int)$bounds['restored_hi'] : -1;
+
+  $messagesStmt = $db->prepare("
+    SELECT to_char(date_trunc('hour', recent.event_time), 'YYYY-MM-DD HH24:00') AS h,
+           COUNT(*)::int AS c
+    FROM (
+      SELECT c.date + c.\"time\" AS event_time
+      FROM message m
+      JOIN calendar c ON c.data_id = m.date
+      WHERE m.date BETWEEN CAST(:lo AS integer) AND CAST(:hi AS integer)
+        AND c.data_id > 0
+        AND (c.date + c.\"time\") >= CAST(:since_live AS timestamp)
+
+      UNION ALL
+
+      SELECT c.date + c.\"time\" AS event_time
+      FROM message m
+      JOIN calendar c ON c.data_id = m.date
+      WHERE m.date BETWEEN CAST(:restored_lo AS integer) AND CAST(:restored_hi AS integer)
+        AND m.date < 0
+        AND (c.date + c.\"time\") >= CAST(:since_restored AS timestamp)
+    ) recent
+    GROUP BY 1
+    ORDER BY 1
+  ");
+  $messagesStmt->execute([
+    ':lo' => $lo,
+    ':hi' => $hi,
+    ':restored_lo' => $restoredLo,
+    ':restored_hi' => $restoredHi,
+    ':since_live' => $since,
+    ':since_restored' => $since,
+  ]);
+  $messagesPerHour = $messagesStmt->fetchAll(PDO::FETCH_ASSOC);
+  $db->commit();
+} catch (PDOException $e) {
+  if ($db->inTransaction()) {
+    $db->rollBack();
+  }
+  error_log("dashboard/stats message counts failed: " . $e->getMessage());
+  http_response_code(500);
+  json_out(['ok' => false, 'error' => 'Unable to load message statistics']);
+}
 
 // Correlation hits by case (7d)
 $correlationByCase = safe_query($db, "

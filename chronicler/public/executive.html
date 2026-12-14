@@ -1,0 +1,162 @@
+<!--
+ OpenSIEM - Security Information & Event Management
+ Copyright (c) 2024–present
+ Licensed under GNU GPL v3.0
+ See LICENSE for details.
+-->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chronicler • Executive Security Summary</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/dashboard.css">
+  <style>
+    :root { --bg:#0f1521; --line:#1c2434; --ink:#d6e3f3; --muted:#8a94a6; --head:#c8dff5; --good:#7ecb7e; --bad:#ff7b7b; --warn:#ffd66e; --info:#6ea8fe; }
+    .rp-toolbar { display:flex; gap:10px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); align-items:center; flex-wrap:wrap; }
+    .rp-toolbar select, .rp-toolbar input { padding:7px 9px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); font-size:13px; }
+    .rp-toolbar button, .modal-actions button { padding:7px 13px; background:#1c2434; color:#e9eef5; border:1px solid #2a3550; border-radius:6px; cursor:pointer; font-size:13px; }
+    .rp-toolbar button.primary, .modal-actions button.primary { background:#1a3a5c; border-color:#2a5a8c; color:#c8dff5; }
+    .rp-toolbar button:hover { filter:brightness(1.15); }
+    .rp-toolbar .sp { flex:1; }
+    #customRange { display:none; gap:6px; align-items:center; color:var(--muted); font-size:12px; }
+
+    .rp-page { max-width:1180px; margin:16px auto 40px; padding:0 14px; color:var(--ink); }
+    .rp-head { border-bottom:2px solid #2a5a8c; padding-bottom:10px; margin-bottom:14px; }
+    .rp-org { color:var(--muted); font-size:13px; text-transform:uppercase; letter-spacing:.08em; }
+    .rp-head h1 { margin:2px 0 4px; font-size:26px; color:var(--head); }
+    .rp-period { font-size:15px; } .rp-meta { color:var(--muted); font-size:12px; margin-top:3px; }
+    .rp-page h2 { font-size:15px; color:var(--head); margin:22px 0 8px; text-transform:uppercase; letter-spacing:.05em; }
+    .rp-section { break-inside:avoid; }
+
+    .kpi-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
+    .kpi { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+    .kpi .k-label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
+    .kpi .k-val { font-size:26px; font-weight:800; color:var(--head); margin:3px 0 1px; }
+    .kpi .k-val small { font-size:13px; font-weight:600; color:var(--muted); margin-left:3px; }
+    .kpi .k-sub { font-size:12px; color:var(--muted); min-height:16px; }
+    .delta { font-size:12px; font-weight:700; } .delta.good { color:var(--good); } .delta.bad { color:var(--bad); } .delta.neutral { color:var(--muted); }
+    .sevchip { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; margin:2px 3px 0 0; border:1px solid; }
+    .sevchip.critical { color:#ff6b6b; border-color:#8b1a1a; background:#2a0808; } .sevchip.high { color:#ff9060; border-color:#7a3010; background:#241008; }
+    .sevchip.mid { color:#ffc040; border-color:#7a5500; background:#1e1400; } .sevchip.low { color:#6ea8fe; border-color:#1a3a5c; background:#0a1426; }
+
+    #obsList { list-style:none; padding:0; margin:0; }
+    #obsList li { padding:6px 10px; margin:4px 0; border-left:4px solid var(--info); background:var(--bg); border-radius:0 6px 6px 0; font-size:14px; }
+    #obsList li.good { border-color:var(--good); } #obsList li.warn { border-color:var(--warn); } #obsList li.bad { border-color:var(--bad); }
+    #obsList .ico { display:inline-block; width:20px; font-weight:800; }
+    #obsList .good .ico { color:var(--good); } #obsList .warn .ico { color:var(--warn); } #obsList .bad .ico { color:var(--bad); } #obsList .info .ico { color:var(--info); }
+
+    .two-col { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    .chart-box { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; height:270px; position:relative; }
+    table.rp { width:100%; border-collapse:collapse; background:var(--bg); border:1px solid var(--line); border-radius:8px; }
+    table.rp th, table.rp td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:left; font-size:13px; }
+    table.rp th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.05em; white-space:nowrap; }
+    table.rp td.n, table.rp th.n { text-align:right; font-variant-numeric:tabular-nums; }
+    table.rp a { color:var(--info); text-decoration:none; } table.rp a:hover { text-decoration:underline; }
+    .empty { color:var(--muted); font-style:italic; padding:10px; }
+    .sevtxt.critical { color:#ff6b6b; font-weight:700; } .sevtxt.high { color:#ff9060; font-weight:700; } .sevtxt.mid { color:#ffc040; } .sevtxt.low { color:#6ea8fe; }
+    .pct-good { color:var(--good); } .pct-mid { color:var(--warn); } .pct-bad { color:var(--bad); }
+    .method { color:var(--muted); font-size:12px; line-height:1.55; border-top:1px solid var(--line); margin-top:26px; padding-top:10px; }
+    .banner { margin:8px 0; padding:9px 12px; border-radius:6px; font-size:13px; background:#2a0808; border:1px solid #8b1a1a; color:#ff9a9a; }
+
+    #setModal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; align-items:center; justify-content:center; z-index:50; }
+    #setModal .box { background:var(--bg); border:1px solid #2a3550; border-radius:10px; padding:18px; width:560px; max-width:96vw; }
+    #setModal h3 { margin:0 0 10px; color:var(--head); } #setModal label { font-size:12px; color:var(--muted); display:block; margin:8px 0 3px; }
+    #setModal input { padding:7px 9px; border-radius:6px; border:1px solid var(--line); background:#0b0f14; color:var(--ink); font-size:13px; width:100%; box-sizing:border-box; }
+    .sla-grid { display:grid; grid-template-columns:90px repeat(4, 1fr); gap:6px; align-items:center; font-size:12px; color:var(--muted); }
+    .modal-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; } #setMsg { font-size:12px; color:var(--muted); margin-top:8px; min-height:15px; }
+
+    @media (max-width:900px) { .kpi-grid { grid-template-columns:repeat(2, 1fr); } .two-col { grid-template-columns:1fr; } }
+    @media print {
+      :root { --bg:#fff; --line:#d5dbe6; --ink:#1b2433; --muted:#5a6678; --head:#0f2a4a; }
+      body { background:#fff !important; color:#1b2433 !important; }
+      .top-nav, .rp-toolbar, #setModal, .noprint { display:none !important; }
+      .rp-page { max-width:none; margin:0; padding:0; }
+      .kpi, table.rp, .chart-box, #obsList li { background:#fff !important; }
+      #obsList li { border-top:1px solid #d5dbe6; border-right:1px solid #d5dbe6; border-bottom:1px solid #d5dbe6; }
+      .sevchip { background:#fff !important; } .rp-section, table.rp tr { break-inside:avoid; }
+      @page { margin:14mm; }
+    }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <nav class="top-nav">
+    <a href="/">Dashboard</a>
+    <a href="/correlation.html">Correlation Rules</a>
+    <a href="/artifacts.html">Artifacts</a>
+    <a href="/alerts.html">Alerts</a>
+    <a href="/logs.html">Logs</a>
+    <a class="active" href="/reports.html">Reports</a>
+    <a href="/archive.html">Archive</a>
+    <a href="/clients.html">Clients</a>
+    <a href="/users.html">Users</a>
+    <a href="/settings.html">Settings</a>
+  </nav>
+
+  <section class="rp-toolbar">
+    <label class="muted">Period
+      <select id="rangeSel">
+        <option value="7d">Last 7 days</option>
+        <option value="30d" selected>Last 30 days</option>
+        <option value="90d">Last 90 days</option>
+        <option value="this_month">This month so far</option>
+        <option value="last_month">Last month</option>
+        <option value="custom">Custom…</option>
+      </select>
+    </label>
+    <span id="customRange"><input type="date" id="fromD"> to <input type="date" id="toD"></span>
+    <button id="goBtn" class="primary">Update</button>
+    <span class="sp"></span>
+    <button id="csvBtn">⬇ Tables (CSV)</button>
+    <button id="printBtn">🖨 Print / save as PDF</button>
+    <button id="setBtn" style="display:none">⚙ Targets</button>
+  </section>
+
+  <main class="rp-page" id="report">
+    <div id="rpBanner"></div>
+    <header class="rp-head">
+      <div class="rp-org" id="rpOrg"></div>
+      <h1>Executive Security Summary</h1>
+      <div class="rp-period" id="rpPeriod">Loading…</div>
+      <div class="rp-meta" id="rpMeta"></div>
+    </header>
+
+    <section class="rp-section"><h2>Key figures</h2><div class="kpi-grid" id="kpiGrid"></div></section>
+    <section class="rp-section"><h2>Key observations</h2><ul id="obsList"></ul></section>
+
+    <section class="two-col rp-section">
+      <div><h2>Alerts over time</h2><div class="chart-box"><canvas id="chAlerts"></canvas></div></div>
+      <div><h2>Log volume</h2><div class="chart-box"><canvas id="chEvents"></canvas><div id="evNote" class="empty" style="display:none"></div></div></div>
+    </section>
+
+    <section class="rp-section"><h2>Most frequent detections</h2><div id="tblRules"></div></section>
+    <section class="rp-section"><h2>Most affected systems</h2><div id="tblSystems"></div><div class="rp-meta" id="unattr"></div></section>
+    <section class="rp-section"><h2>Response performance</h2><div id="tblSev"></div><h2 style="margin-top:14px">By analyst</h2><div id="tblAnalyst"></div></section>
+    <section class="rp-section"><h2>Notable incidents</h2><div id="tblNotable"></div></section>
+
+    <section class="method" id="method">
+      <b>How these figures are calculated.</b> <b>Alerts raised</b> counts security detections created in the period; system-outage alerts are reported separately.
+      <b>Time to acknowledge</b> runs from the moment an alert is raised to its first acknowledgement; <b>time to close</b> runs from raised to resolved or marked false positive.
+      An alert counts towards a <b>target</b> only once its deadline has passed or it was handled in time; an alert still inside its window is neither a hit nor a miss.
+      Percentage changes compare with the equal-length period immediately before. Log volume comes from an hourly roll-up and may trail live data by a few minutes.
+      Severity of log lines is estimated from keywords in the message text.
+    </section>
+  </main>
+
+  <div id="setModal"><div class="box">
+    <h3>Report settings</h3>
+    <label>Organisation name (printed on the report)</label><input id="setOrg" maxlength="120">
+    <label style="margin-top:12px">Response targets, in minutes</label>
+    <div class="sla-grid"><span></span><b>Critical</b><b>High</b><b>Medium</b><b>Low</b></div>
+    <div class="sla-grid" style="margin-top:4px"><span>Acknowledge</span>
+      <input type="number" min="1" id="sa_critical"><input type="number" min="1" id="sa_high"><input type="number" min="1" id="sa_mid"><input type="number" min="1" id="sa_low"></div>
+    <div class="sla-grid" style="margin-top:4px"><span>Resolve</span>
+      <input type="number" min="1" id="sr_critical"><input type="number" min="1" id="sr_high"><input type="number" min="1" id="sr_mid"><input type="number" min="1" id="sr_low"></div>
+    <div id="setMsg"></div>
+    <div class="modal-actions"><button id="setCancel">Close</button><button id="setSave" class="primary">Save</button></div>
+  </div></div>
+
+  <script src="/executive.js"></script>
+</body>
+</html>

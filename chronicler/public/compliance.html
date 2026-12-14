@@ -1,0 +1,139 @@
+<!--
+ OpenSIEM - Security Information & Event Management
+ Copyright (c) 2024–present
+ Licensed under GNU GPL v3.0
+ See LICENSE for details.
+-->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chronicler • Compliance Evidence Report</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/dashboard.css">
+  <style>
+    :root { --bg:#0f1521; --line:#1c2434; --ink:#d6e3f3; --muted:#8a94a6; --head:#c8dff5; --ok:#7ecb7e; --attn:#ffd66e; --gap:#ff7b7b; --ne:#9aa8bd; --info:#6ea8fe; }
+    .rp-toolbar { display:flex; gap:10px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); align-items:center; flex-wrap:wrap; }
+    .rp-toolbar select, .rp-toolbar input { padding:7px 9px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); font-size:13px; }
+    .rp-toolbar button { padding:7px 13px; background:#1c2434; color:#e9eef5; border:1px solid #2a3550; border-radius:6px; cursor:pointer; font-size:13px; }
+    .rp-toolbar button.primary { background:#1a3a5c; border-color:#2a5a8c; color:#c8dff5; } .rp-toolbar button:hover { filter:brightness(1.15); }
+    .rp-toolbar .sp { flex:1; } .rp-toolbar label { color:var(--muted); font-size:12px; }
+    #customRange { display:none; gap:6px; align-items:center; color:var(--muted); font-size:12px; }
+
+    .rp-page { max-width:1180px; margin:16px auto 40px; padding:0 14px; color:var(--ink); }
+    .rp-head { border-bottom:2px solid #2a5a8c; padding-bottom:10px; margin-bottom:12px; }
+    .rp-org { color:var(--muted); font-size:13px; text-transform:uppercase; letter-spacing:.08em; }
+    .rp-head h1 { margin:2px 0 4px; font-size:26px; color:var(--head); }
+    .rp-period { font-size:15px; } .rp-meta { color:var(--muted); font-size:12px; margin-top:3px; word-break:break-all; }
+    .rp-page h2 { font-size:15px; color:var(--head); margin:24px 0 8px; text-transform:uppercase; letter-spacing:.05em; }
+    .scope { background:#101a2a; border:1px solid #2a5a8c; border-left:4px solid var(--info); border-radius:6px; padding:10px 14px; font-size:13px; line-height:1.55; }
+    .scope b { color:var(--head); }
+
+    .sumgrid { display:grid; grid-template-columns:repeat(5, 1fr); gap:10px; }
+    .sumcard { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; border-top:3px solid var(--line); }
+    .sumcard .n { font-size:28px; font-weight:800; color:var(--head); } .sumcard .l { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
+    .sumcard.ok { border-top-color:var(--ok); } .sumcard.attention { border-top-color:var(--attn); } .sumcard.gap { border-top-color:var(--gap); } .sumcard.not_evidenced { border-top-color:var(--ne); } .sumcard.info { border-top-color:var(--info); }
+
+    table.rp { width:100%; border-collapse:collapse; background:var(--bg); border:1px solid var(--line); border-radius:8px; margin-bottom:6px; }
+    table.rp th, table.rp td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:left; font-size:13px; vertical-align:top; }
+    table.rp th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.05em; white-space:nowrap; }
+    table.rp td.n, table.rp th.n { text-align:right; font-variant-numeric:tabular-nums; }
+    .fwhead { margin:14px 0 4px; font-size:14px; color:var(--head); } .fwhead small { color:var(--muted); font-size:12px; margin-left:6px; }
+    .pill { display:inline-block; padding:1px 9px; border-radius:10px; font-size:11px; font-weight:700; border:1px solid; white-space:nowrap; }
+    .pill.ok { color:var(--ok); border-color:#1a4020; background:#0a1f0a; } .pill.attention { color:var(--attn); border-color:#5c4a00; background:#1e1700; }
+    .pill.gap { color:var(--gap); border-color:#7a1a1a; background:#2a0808; } .pill.not_evidenced { color:var(--ne); border-color:#3a4558; background:#141a26; } .pill.info { color:var(--info); border-color:#1a3a5c; background:#0a1426; }
+    .chip { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; margin:1px 3px 1px 0; border:1px solid #2a3550; color:#b8c7dc; text-decoration:none; background:#121a28; }
+    .chip.direct { border-color:#2a5a8c; } a.chip:hover { filter:brightness(1.3); }
+    .muted { color:var(--muted); font-size:12px; }
+
+    .area { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin:12px 0; break-inside:avoid; }
+    .area h3 { margin:0 0 2px; font-size:16px; color:var(--head); display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .area .purpose { color:var(--muted); font-size:12px; margin-bottom:8px; }
+    .mgrid { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:8px; margin:8px 0; }
+    .metric { border:1px solid var(--line); border-radius:6px; padding:6px 9px; } .metric .ml { font-size:11px; color:var(--muted); } .metric .mv { font-size:18px; font-weight:700; color:var(--head); word-break:break-word; }
+    .metric .mv small { font-size:12px; color:var(--muted); font-weight:600; margin-left:2px; } .metric .mn { font-size:11px; color:var(--muted); }
+    ul.finds { list-style:none; margin:8px 0; padding:0; } ul.finds li { padding:5px 10px; margin:3px 0; border-left:4px solid var(--info); background:#0b121d; border-radius:0 6px 6px 0; font-size:13px; }
+    ul.finds li.ok { border-color:var(--ok); } ul.finds li.attention { border-color:var(--attn); } ul.finds li.gap { border-color:var(--gap); } ul.finds li.info { border-color:var(--info); }
+    .tblt { font-size:12px; color:var(--muted); margin:10px 0 3px; text-transform:uppercase; letter-spacing:.05em; }
+    .banner { margin:8px 0; padding:9px 12px; border-radius:6px; font-size:13px; background:#2a0808; border:1px solid #8b1a1a; color:#ff9a9a; }
+    .method { color:var(--muted); font-size:12px; line-height:1.6; border-top:1px solid var(--line); margin-top:26px; padding-top:10px; } .method li { margin:4px 0; }
+    @media (max-width:900px) { .sumgrid { grid-template-columns:repeat(2, 1fr); } }
+    @media print {
+      :root { --bg:#fff; --line:#d5dbe6; --ink:#1b2433; --muted:#5a6678; --head:#0f2a4a; }
+      body { background:#fff !important; color:#1b2433 !important; }
+      .top-nav, .rp-toolbar, .noprint { display:none !important; }
+      .rp-page { max-width:none; margin:0; padding:0; } .scope, ul.finds li, .metric, .sumcard, table.rp, .area { background:#fff !important; }
+      table.rp tr { break-inside:avoid; } @page { margin:14mm; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="top-nav">
+    <a href="/">Dashboard</a>
+    <a href="/correlation.html">Correlation Rules</a>
+    <a href="/artifacts.html">Artifacts</a>
+    <a href="/alerts.html">Alerts</a>
+    <a href="/logs.html">Logs</a>
+    <a class="active" href="/reports.html">Reports</a>
+    <a href="/archive.html">Archive</a>
+    <a href="/clients.html">Clients</a>
+    <a href="/users.html">Users</a>
+    <a href="/settings.html">Settings</a>
+  </nav>
+
+  <section class="rp-toolbar">
+    <label>Period
+      <select id="rangeSel">
+        <option value="30d">Last 30 days</option>
+        <option value="90d" selected>Last 90 days</option>
+        <option value="180d">Last 6 months</option>
+        <option value="365d">Last 12 months</option>
+        <option value="custom">Custom…</option>
+      </select>
+    </label>
+    <span id="customRange"><input type="date" id="fromD"> to <input type="date" id="toD"></span>
+    <label>Framework
+      <select id="fwSel">
+        <option value="all">All frameworks</option>
+        <option value="iso27001">ISO/IEC 27001:2022</option>
+        <option value="soc2">SOC 2</option>
+        <option value="nist">NIST (800-53 and CSF 2.0)</option>
+      </select>
+    </label>
+    <button id="goBtn" class="primary">Update</button>
+    <span class="sp"></span>
+    <button id="jsonBtn" title="The complete evidence, with the report ID">⬇ Evidence (JSON)</button>
+    <button id="csvBtn">⬇ Controls (CSV)</button>
+    <button id="printBtn">🖨 Print / save as PDF</button>
+  </section>
+
+  <main class="rp-page" id="report">
+    <div id="rpBanner"></div>
+    <header class="rp-head">
+      <div class="rp-org" id="rpOrg"></div>
+      <h1>Compliance Evidence Report</h1>
+      <div class="rp-period" id="rpPeriod">Loading…</div>
+      <div class="rp-meta" id="rpMeta"></div>
+    </header>
+
+    <div class="scope" id="scope"></div>
+
+    <h2>Overview</h2>
+    <div class="sumgrid" id="sumGrid"></div>
+    <div class="muted" id="sumNote" style="margin-top:6px"></div>
+
+    <h2>Controls and the evidence behind them</h2>
+    <div id="matrix"></div>
+
+    <h2>Evidence</h2>
+    <div id="areas"></div>
+
+    <section class="method">
+      <b>Scope and method</b>
+      <ul id="limits"></ul>
+    </section>
+  </main>
+
+  <script src="/compliance.js"></script>
+</body>
+</html>

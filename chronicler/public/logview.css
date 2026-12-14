@@ -1,0 +1,18 @@
+/* logview.css — rich log lines, shared by the dashboard Jumbotron and the Logs page */
+.ll          { padding:1px 0; cursor:pointer; }
+.ll:hover    { background:rgba(122,176,216,.08); }
+.ll-t        { color:#4a6a8a; margin-right:8px; }
+.ll-ip       { color:#6ea8fe; font-family:monospace; margin-right:8px; text-decoration:none; }
+.ll-ip:hover { text-decoration:underline; color:#9ec5ff; }
+.ll-h        { color:#8aa4c4; margin-right:8px; }
+.ll-p        { color:#7ab0d8; margin-right:6px; }
+.ll-m        { color:#c9d7ef; }
+.ll.mid      .ll-m { color:#ffd66e; }
+.ll.high     .ll-m { color:#ff9a9a; }
+.ll.critical .ll-m { color:#ff5b5b; font-weight:600; }
+.ll-m mark   { background:#5c4a00; color:#fff2b3; padding:0 1px; border-radius:2px; }
+
+/* Logs page: hide lines below a chosen severity */
+.minsev-mid      .ll.info                       { display:none; }
+.minsev-high     .ll.info, .minsev-high .ll.mid { display:none; }
+.minsev-critical .ll.info, .minsev-critical .ll.mid, .minsev-critical .ll.high { display:none; }

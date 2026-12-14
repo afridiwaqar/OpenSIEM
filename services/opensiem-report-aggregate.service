@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenSIEM report aggregation (hourly log-volume roll-up for the Reports page)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+# Run as the account that runs opensiem.py: it must be able to read /etc/opensiem/opensiem.conf
+User=agent
+WorkingDirectory=/opt/opensiem
+ExecStart=/usr/bin/python3 /opt/opensiem/report_aggregate.py
+Nice=10
+# The job takes a lock, so an overlapping run exits at once instead of double-counting.
