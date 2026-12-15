@@ -199,12 +199,16 @@
     const s = await GET('/api/reports/settings.php'); if (!s.ok) return;
     $('setOrg').value = s.org_name;
     SEVS.forEach(k => { $('sa_' + k).value = s.sla.ack[k]; $('sr_' + k).value = s.sla.resolve[k]; });
+    SEVS.forEach(k => { $('sw_' + k).value = s.workload_weights[k]; });
     $('setMsg').textContent = ''; $('setModal').style.display = 'flex';
   }
   async function saveSettings() {
-    const sla = { ack: {}, resolve: {} };
-    SEVS.forEach(k => { sla.ack[k] = Number($('sa_' + k).value); sla.resolve[k] = Number($('sr_' + k).value); });
-    const r = await POST('/api/reports/settings.php', { org_name: $('setOrg').value, sla });
+    const sla = { ack: {}, resolve: {} }, workload_weights = {};
+    SEVS.forEach(k => {
+      sla.ack[k] = Number($('sa_' + k).value); sla.resolve[k] = Number($('sr_' + k).value);
+      workload_weights[k] = Number($('sw_' + k).value);
+    });
+    const r = await POST('/api/reports/settings.php', { org_name: $('setOrg').value, sla, workload_weights });
     $('setMsg').textContent = r.ok ? 'Saved.' : (r.error || 'Could not save');
     if (r.ok) { $('setModal').style.display = 'none'; load(); }
   }

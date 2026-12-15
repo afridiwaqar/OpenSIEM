@@ -53,6 +53,31 @@ CREATE TABLE IF NOT EXISTS report_settings (
     org_name   varchar(120) NOT NULL DEFAULT 'Your organization',
     sla        jsonb NOT NULL DEFAULT '{"ack":{"critical":15,"high":60,"mid":240,"low":1440},
                                         "resolve":{"critical":240,"high":1440,"mid":4320,"low":10080}}',
+    workload_weights jsonb NOT NULL DEFAULT '{"critical":8,"high":4,"mid":2,"low":1}',
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE report_settings ADD COLUMN IF NOT EXISTS workload_weights jsonb NOT NULL DEFAULT '{"critical":8,"high":4,"mid":2,"low":1}';
 INSERT INTO report_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+-- 4) Auditable assignment, acknowledgement and status history -------------------
+-- These events are exact from the migration onward. Existing alert_notes remain
+-- available for context but are not a reliable source of structured history.
+CREATE TABLE IF NOT EXISTS alert_events (
+    id            bigserial PRIMARY KEY,
+    alert_id      integer NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    happened_at   timestamptz NOT NULL DEFAULT now(),
+    actor_id      integer REFERENCES login(user_id) ON DELETE SET NULL,
+    kind          varchar(30) NOT NULL,
+    from_user_id  integer REFERENCES login(user_id) ON DELETE SET NULL,
+    to_user_id    integer REFERENCES login(user_id) ON DELETE SET NULL
+);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alert_events_time_kind
+    ON alert_events (happened_at, kind);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alert_events_alert_time
+    ON alert_events (alert_id, happened_at);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alert_events_to_time
+    ON alert_events (to_user_id, happened_at) WHERE to_user_id IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alert_events_actor_time
+    ON alert_events (actor_id, happened_at) WHERE actor_id IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alerts_acknowledged_by
+    ON alerts (acknowledged_by);

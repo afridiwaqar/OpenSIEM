@@ -2,6 +2,7 @@
 // /var/www/chronicler/api/alerts/escalate.php
 require_once __DIR__ . '/../../config/auth.php';
 require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/_events.php';
 
 require_login();
 header('Content-Type: application/json');
@@ -14,7 +15,7 @@ if (session_status() === PHP_SESSION_NONE) {
 }
 
 function current_user_id(): int {
-    $uid = (int)($_SESSION['user_id'] ?? $_SESSION['id'] ?? $_SESSION['uid'] ?? 0);
+    $uid = (int)(current_user()['user_id'] ?? $_SESSION['user_id'] ?? $_SESSION['id'] ?? $_SESSION['uid'] ?? 0);
     if ($uid === 0) {
         global $db;
         try {
@@ -203,6 +204,9 @@ function notify_analyst(PDO $db, int $alert_id, int $analyst_id,
                                         $stmt = $db->query("SELECT user_id FROM login WHERE role = 'admin' LIMIT 1");
                                         $me = (int)$stmt->fetchColumn() ?: 1;
                                     }
+                                    record_alert_event($db, $alert_id, $me, $analyst_id ? 'assigned' : 'unassigned',
+                                                       $alert['assigned_to'] === null ? null : (int)$alert['assigned_to'],
+                                                       $analyst_id ?: null);
 
                                     if ($analyst_id) {
                                         $s = $db->prepare("SELECT username FROM login WHERE user_id = ?");
@@ -231,11 +235,12 @@ function notify_analyst(PDO $db, int $alert_id, int $analyst_id,
                                         exit;
                                     }
                                     $me = current_user_id();
+                                    $previous_status = (string)$alert['status'];
 
                                     $db->prepare(
                                         "UPDATE alerts SET
                                         status          = ?,
-                                        is_active       = CASE WHEN ? IN ('resolved','false_positive') THEN false ELSE is_active END,
+                                        is_active       = CASE WHEN ? IN ('resolved','false_positive') THEN false WHEN ? = 'open' THEN true ELSE is_active END,
                                                  resolved_at     = CASE WHEN ? IN ('resolved','false_positive') AND resolved_at IS NULL THEN now() ELSE resolved_at END,
                                                  first_ack_at    = CASE WHEN ? = 'investigating' AND first_ack_at IS NULL THEN now() ELSE first_ack_at END,
                                                  acknowledged_by = CASE WHEN ? = 'investigating' AND acknowledged_by IS NULL THEN ? ELSE acknowledged_by END,
@@ -243,11 +248,21 @@ function notify_analyst(PDO $db, int $alert_id, int $analyst_id,
                                                  WHERE id = ?"
                                     )->execute([
                                         $new_status,
-                                        $new_status, $new_status,
+                                        $new_status, $new_status, $new_status,
                                         $new_status, $new_status, $me,
                                         $new_status,
                                         $alert_id
                                     ]);
+
+                                    if ($new_status === 'investigating' && ($previous_status !== 'investigating' || empty($alert['first_ack_at']))) {
+                                        record_alert_event($db, $alert_id, $me, 'acknowledged');
+                                    } elseif ($new_status === 'resolved' && $previous_status !== 'resolved') {
+                                        record_alert_event($db, $alert_id, $me, 'resolved');
+                                    } elseif ($new_status === 'false_positive' && $previous_status !== 'false_positive') {
+                                        record_alert_event($db, $alert_id, $me, 'false_positive');
+                                    } elseif ($new_status === 'open' && $previous_status !== 'open') {
+                                        record_alert_event($db, $alert_id, $me, 'reopened');
+                                    }
 
                                     $label_map = [
                                         'open'           => 'reopened',

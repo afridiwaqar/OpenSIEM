@@ -1,7 +1,7 @@
 <?php
 // /var/www/chronicler/api/reports/settings.php
 //   GET   -> organisation name and SLA targets (any user who can read)
-//   POST  {org_name, sla:{ack:{critical,high,mid,low}, resolve:{...}}}   admin only, CSRF token required
+//   POST  {org_name, sla:{...}, workload_weights:{critical,high,mid,low}}   admin only, CSRF required
 require_once __DIR__ . '/../../config/auth.php';
 require_once __DIR__ . '/../../config/db.php';
 require_once __DIR__ . '/_lib.php';
@@ -34,8 +34,20 @@ try {
     foreach (RPT_SEVERITIES as $s)
         if ($sla['resolve'][$s] < $sla['ack'][$s]) rpt_fail(400, "Resolve target for $s cannot be shorter than its acknowledge target");
 
-    $st = $db->prepare("UPDATE report_settings SET org_name = :n, sla = CAST(:s AS jsonb), updated_at = now() WHERE id = 1");
-    $st->execute([':n' => $name, ':s' => json_encode($sla)]);
+    $current = rpt_settings($db);
+    $weights = $current['workload_weights'];
+    if (isset($in['workload_weights'])) {
+        if (!is_array($in['workload_weights'])) rpt_fail(400, 'Workload weights must be an object');
+        foreach (RPT_SEVERITIES as $s) {
+            $v = $in['workload_weights'][$s] ?? null;
+            if (!is_numeric($v) || (int)$v != $v || $v < 1 || $v > 1000)
+                rpt_fail(400, "Workload weight for $s must be a whole number between 1 and 1000");
+            $weights[$s] = (int)$v;
+        }
+    }
+    $st = $db->prepare("UPDATE report_settings SET org_name = :n, sla = CAST(:s AS jsonb),
+                        workload_weights = CAST(:w AS jsonb), updated_at = now() WHERE id = 1");
+    $st->execute([':n' => $name, ':s' => json_encode($sla), ':w' => json_encode($weights)]);
     echo json_encode(['ok' => true] + rpt_settings($db));
 } catch (PDOException $e) {
     rpt_fail(500, $e->getCode() === '42P01' ? 'Reporting is not set up yet. Run reports_migration.sql.' : $e->getMessage());

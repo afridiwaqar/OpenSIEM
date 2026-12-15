@@ -71,13 +71,17 @@ function rpt_period(PDO $db, array $q): array {
 }
 
 function rpt_settings(PDO $db): array {
-    $r = $db->query("SELECT org_name, sla FROM report_settings WHERE id = 1")->fetch(PDO::FETCH_ASSOC);
+    $r = $db->query("SELECT org_name, sla, workload_weights FROM report_settings WHERE id = 1")->fetch(PDO::FETCH_ASSOC);
     $sla = $r ? json_decode($r['sla'], true) : null;
+    $weights = $r ? json_decode($r['workload_weights'], true) : null;
     $def = ['ack' => ['critical' => 15, 'high' => 60, 'mid' => 240, 'low' => 1440],
-            'resolve' => ['critical' => 240, 'high' => 1440, 'mid' => 4320, 'low' => 10080]];
+            'resolve' => ['critical' => 240, 'high' => 1440, 'mid' => 4320, 'low' => 10080],
+            'workload_weights' => ['critical' => 8, 'high' => 4, 'mid' => 2, 'low' => 1]];
     foreach (['ack', 'resolve'] as $k) foreach (RPT_SEVERITIES as $s)
         $def[$k][$s] = (int)($sla[$k][$s] ?? $def[$k][$s]);
-    return ['org_name' => $r['org_name'] ?? 'Your organization', 'sla' => $def];
+    foreach (RPT_SEVERITIES as $s) $def['workload_weights'][$s] = (int)($weights[$s] ?? $def['workload_weights'][$s]);
+    return ['org_name' => $r['org_name'] ?? 'Your organization', 'sla' => ['ack' => $def['ack'], 'resolve' => $def['resolve']],
+            'workload_weights' => $def['workload_weights']];
 }
 
 // "SSH Brute Force to Successful Login on 10.0.0.5" -> "SSH Brute Force to Successful Login"

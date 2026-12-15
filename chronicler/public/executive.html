@@ -153,6 +153,11 @@
       <input type="number" min="1" id="sa_critical"><input type="number" min="1" id="sa_high"><input type="number" min="1" id="sa_mid"><input type="number" min="1" id="sa_low"></div>
     <div class="sla-grid" style="margin-top:4px"><span>Resolve</span>
       <input type="number" min="1" id="sr_critical"><input type="number" min="1" id="sr_high"><input type="number" min="1" id="sr_mid"><input type="number" min="1" id="sr_low"></div>
+    <label style="margin-top:12px">Analyst workload points (severity weights)</label>
+    <div class="sla-grid"><span></span><b>Critical</b><b>High</b><b>Medium</b><b>Low</b></div>
+    <div class="sla-grid" style="margin-top:4px"><span>Points</span>
+      <input type="number" min="1" max="1000" id="sw_critical"><input type="number" min="1" max="1000" id="sw_high">
+      <input type="number" min="1" max="1000" id="sw_mid"><input type="number" min="1" max="1000" id="sw_low"></div>
     <div id="setMsg"></div>
     <div class="modal-actions"><button id="setCancel">Close</button><button id="setSave" class="primary">Save</button></div>
   </div></div>

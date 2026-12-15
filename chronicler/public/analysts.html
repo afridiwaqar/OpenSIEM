@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chronicler • Analyst Workload Report</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/dashboard.css">
+  <style>
+    :root { --bg:#0f1521; --line:#1c2434; --ink:#d6e3f3; --muted:#8a94a6; --head:#c8dff5; --info:#6ea8fe; --warn:#ffd66e; }
+    .toolbar { display:flex; gap:9px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); align-items:center; flex-wrap:wrap; }
+    .toolbar select,.toolbar input,.toolbar button { padding:7px 9px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); font-size:13px; }
+    .toolbar button { cursor:pointer; } .toolbar .sp { flex:1; }
+    .page { max-width:1400px; margin:16px auto 40px; padding:0 14px; color:var(--ink); }
+    h1 { color:var(--head); font-size:25px; margin:0 0 4px; } h2 { color:var(--head); font-size:15px; margin:22px 0 8px; text-transform:uppercase; }
+    .meta,.note,.empty { color:var(--muted); font-size:12px; }
+    .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:9px; margin:12px 0; }
+    .card,.box { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:11px 13px; }
+    .label { font-size:10px; text-transform:uppercase; color:var(--muted); letter-spacing:.06em; }
+    .value { font-size:23px; font-weight:750; color:var(--head); margin:4px 0; }
+    .sub { font-size:11px; color:var(--muted); }
+    .table-wrap { overflow:auto; border:1px solid var(--line); border-radius:8px; }
+    table { border-collapse:collapse; width:100%; min-width:850px; background:var(--bg); }
+    th,td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); font-size:12px; vertical-align:top; }
+    th { color:var(--muted); text-transform:uppercase; font-size:10px; white-space:nowrap; }
+    td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+    .flag { color:var(--warn); font-weight:700; } .banner { margin:8px 0; padding:9px 12px; border:1px solid #8b1a1a; background:#2a0808; color:#ff9a9a; border-radius:6px; }
+    .split { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    .obs { margin:4px 0; padding:7px 10px; border-left:3px solid var(--warn); background:var(--bg); font-size:13px; }
+    details summary { cursor:pointer; color:var(--info); }
+    @media(max-width:850px) { .split { grid-template-columns:1fr; } }
+    @media print { .top-nav,.toolbar { display:none !important; } body { background:#fff; } .page,.box,table { color:#172033; background:#fff; } }
+  </style>
+</head>
+<body>
+  <nav class="top-nav">
+    <a href="/">Dashboard</a><a href="/alerts.html">Alerts</a><a class="active" href="/reports.html">Reports</a>
+    <a href="/executive.html">Executive Summary</a><a href="/compliance.html">Compliance Evidence</a>
+  </nav>
+  <div class="toolbar">
+    <label>Period <select id="range">
+      <option value="7d">Last 7 days</option><option value="30d" selected>Last 30 days</option>
+      <option value="90d">Last 90 days</option><option value="180d">Last 180 days</option>
+      <option value="365d">Last 365 days</option><option value="this_month">This month</option>
+      <option value="last_month">Last month</option><option value="custom">Custom</option>
+    </select></label>
+    <span id="customRange" hidden><input type="date" id="fromDate"> to <input type="date" id="toDate"></span>
+    <label id="analystFilter" hidden>Analyst <select id="analyst"><option value="all">Team</option></select></label>
+    <button id="refresh">Update</button><button id="print">Print / Save PDF</button>
+    <span class="sp"></span><span id="status" class="meta"></span>
+  </div>
+  <main class="page">
+    <div id="error"></div>
+    <h1>Analyst Workload &amp; Performance</h1>
+    <div id="periodLabel" class="meta">Loading report…</div>
+    <div class="note">For capacity planning and process improvement, not ranking. Individual response times start at assignment; team response times start when alerts were raised. Percentages are hidden when the denominator is below five.</div>
+    <section id="teamSection"><h2>Team summary</h2><div id="teamCards" class="cards"></div></section>
+    <section><h2>Per-analyst activity</h2><div id="analystTable"></div></section>
+    <section><h2>Workload balance</h2><div id="workload" class="box"></div></section>
+    <section><h2>Open backlog &amp; ageing</h2><div id="backlogTable"></div></section>
+    <section class="split">
+      <div><h2>Coverage pattern</h2><div id="coverage" class="box"></div></div>
+      <div><h2>Triage latency</h2><div id="triage" class="box"></div></div>
+    </section>
+    <section id="drillSection"><h2>Alert drill-down &amp; timelines</h2><div id="drilldown"></div></section>
+    <section><h2>Observations</h2><div id="observations"></div></section>
+    <section><h2>Data limitations</h2><div id="limitations" class="note"></div></section>
+  </main>
+  <script src="/analysts.js"></script>
+</body>
+</html>
