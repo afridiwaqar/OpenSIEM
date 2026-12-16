@@ -81,3 +81,97 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alert_events_actor_time
     ON alert_events (actor_id, happened_at) WHERE actor_id IS NOT NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alerts_acknowledged_by
     ON alerts (acknowledged_by);
+
+-- 5) Log categories for SOC operations reports ---------------------------------
+-- These editable regexes are evaluated in one CASE per message by
+-- report_aggregate.py. If patterns change, reset/rebuild the hourly category
+-- roll-up to make historical results consistent; do large backfills off-hours.
+CREATE TABLE IF NOT EXISTS report_categories (
+    code       varchar(60) PRIMARY KEY,
+    label      varchar(120) NOT NULL,
+    pattern    text NOT NULL,
+    priority   smallint NOT NULL DEFAULT 100,
+    enabled    boolean NOT NULL DEFAULT true
+);
+
+INSERT INTO report_categories (code, label, pattern, priority) VALUES
+    ('win_4625', 'Windows failed logon (4625)', 'Security:4625', 10),
+    ('win_4624', 'Windows successful logon (4624)', 'Security:4624', 11),
+    ('win_4672', 'Windows privileged logon (4672)', 'Security:4672', 12),
+    ('win_4720', 'Windows account created (4720)', 'Security:4720', 13),
+    ('win_4698', 'Windows scheduled task created (4698)', 'Security:4698', 14),
+    ('win_7045', 'Windows service installed (7045)', 'System:7045|SERVICE_INSTALLED', 15),
+    ('win_1102', 'Windows security log cleared (1102)', 'Security:1102', 16),
+    ('sudo', 'Sudo activity', 'sudo:', 20),
+    ('privileged_logon', 'Linux privileged logon', '(^|[[:space:]])su([0-9])?:|session opened for user root', 30),
+    ('auth_failed', 'Failed authentication', 'SSH login failed|SSH invalid user|SSH brute force|Failed password|Invalid user|authentication failure|Audit USER_AUTH FAILURE|Audit USER_LOGIN FAILURE', 40),
+    ('auth_success', 'Successful authentication', 'SSH login accepted|Accepted (password|publickey|keyboard-interactive)|Audit USER_AUTH SUCCESS|Audit USER_LOGIN SUCCESS|login successful', 41)
+ON CONFLICT (code) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS report_hourly_cat (
+    hour       timestamp NOT NULL,
+    device_ip  varchar(45) NOT NULL,
+    category   varchar(60) NOT NULL REFERENCES report_categories(code) ON DELETE CASCADE,
+    n          bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour, device_ip, category)
+);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_report_hourly_cat_category_hour
+    ON report_hourly_cat (category, hour);
+
+-- 6) Stable correlation-rule identity and editable ATT&CK mapping --------------
+-- use_case_id avoids relying on the human-readable rule name after a rename.
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS use_case_id integer
+    REFERENCES use_cases(case_id) ON DELETE SET NULL;
+
+-- Existing correlation alerts include the original rule name in details.case_name.
+UPDATE alerts a
+   SET use_case_id = u.case_id
+  FROM use_cases u
+ WHERE a.use_case_id IS NULL
+   AND a.alert_type = 'correlation'
+   AND substring(a.admin_note FROM '"details": *[{][^}]*"case_name": *"([^"]*)"') = u.case_name;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_alerts_use_case_created
+    ON alerts (use_case_id, created_at);
+
+CREATE TABLE IF NOT EXISTS rule_tactic_map (
+    case_id    integer NOT NULL REFERENCES use_cases(case_id) ON DELETE CASCADE,
+    tactic     varchar(100) NOT NULL,
+    technique  varchar(20) NOT NULL,
+    PRIMARY KEY (case_id, tactic, technique)
+);
+
+-- Seed only when a configured rule name clearly identifies the behavior.
+-- T1070.001 was superseded; MITRE currently identifies Clear Windows Event Logs
+-- as T1685.005. Keep this table editable as rule names and coverage evolve.
+INSERT INTO rule_tactic_map (case_id, tactic, technique)
+SELECT case_id, 'Credential Access', 'T1110'
+  FROM use_cases
+ WHERE case_name ~* '(ssh|windows).*brute.?force|brute.?force.*(ssh|windows)'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO rule_tactic_map (case_id, tactic, technique)
+SELECT case_id, 'Discovery', 'T1046'
+  FROM use_cases
+ WHERE case_name ~* 'port.*scan|scan.*port'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO rule_tactic_map (case_id, tactic, technique)
+SELECT case_id, tactic, 'T1543.003'
+  FROM use_cases
+ CROSS JOIN (VALUES ('Persistence'), ('Privilege Escalation')) AS t(tactic)
+ WHERE case_name ~* '(windows.*service.*install|service.*install.*windows|windows.*7045)'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO rule_tactic_map (case_id, tactic, technique)
+SELECT case_id, tactic, 'T1053.005'
+  FROM use_cases
+ CROSS JOIN (VALUES ('Execution'), ('Persistence'), ('Privilege Escalation')) AS t(tactic)
+ WHERE case_name ~* '(windows.*scheduled.?task|scheduled.?task.*windows|windows.*4698)'
+ON CONFLICT DO NOTHING;
+
+INSERT INTO rule_tactic_map (case_id, tactic, technique)
+SELECT case_id, 'Defense Impairment', 'T1685.005'
+  FROM use_cases
+ WHERE case_name ~* '(windows.*(log|event).*clear|(log|event).*clear.*windows|windows.*1102)'
+ON CONFLICT DO NOTHING;

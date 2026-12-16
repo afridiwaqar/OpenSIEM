@@ -324,14 +324,15 @@ def _entity_to_ip(entity_key: str):
 
 
 def raise_correlation_alarm(case_name, entity_key=None, severity='high',
-                            details=None, fk_msg_id=None):
+                            details=None, fk_msg_id=None, use_case_id=None):
     return alarm_system.raise_alarm(
         case_name=case_name,
         source_ip=_entity_to_ip(entity_key),
         severity=severity,
         details=details,
         alert_type='correlation',
-        fk_msg_id=fk_msg_id
+        fk_msg_id=fk_msg_id,
+        use_case_id=use_case_id
     )
 
 
@@ -454,7 +455,8 @@ def _fire_rule(case_id: int, uc: dict, entity_key: str,
             'entity':       entity_key,
             'entity_field': uc['entity_field'],
             'sequence':     matched_mids
-        }
+        },
+        use_case_id=case_id
     )
 
     alert_id = None

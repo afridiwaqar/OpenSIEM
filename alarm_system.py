@@ -150,7 +150,8 @@ class AlarmSystem:
         severity: str = "mid",
         details: dict | str | None = None,
         alert_type: str = "correlation",
-        fk_msg_id: int | None = None
+        fk_msg_id: int | None = None,
+        use_case_id: int | None = None
     ) -> dict:
 
         sev = self._normalize_severity(severity)
@@ -165,8 +166,8 @@ class AlarmSystem:
             if found:
                 existing_id, count = found
                 cur.execute(
-                    "UPDATE alerts SET count = %s WHERE id = %s",
-                    (count + 1, existing_id)
+                    "UPDATE alerts SET count = %s, use_case_id = COALESCE(use_case_id, %s) WHERE id = %s",
+                    (count + 1, use_case_id, existing_id)
                 )
                 self._insert_occurrence_summary(cur, existing_id, fk_msg_id, source_ip, admin_note_json)
                 conn.commit()
@@ -180,12 +181,12 @@ class AlarmSystem:
             cur.execute(
                 """
                 INSERT INTO alerts
-                    (alert_id, alert_type, severity, is_active, count, source_ip, admin_note, fk_msg_id)
+                    (alert_id, alert_type, severity, is_active, count, source_ip, admin_note, fk_msg_id, use_case_id)
                 VALUES
-                    (%s,       %s,         %s,       TRUE,      1,     %s,        %s,         %s)
+                    (%s,       %s,         %s,       TRUE,      1,     %s,        %s,         %s,        %s)
                 RETURNING id
                 """,
-                (external_alert_id, alert_type, sev, source_ip, admin_note_json, fk_msg_id)
+                (external_alert_id, alert_type, sev, source_ip, admin_note_json, fk_msg_id, use_case_id)
             )
             new_id = cur.fetchone()[0]
 
@@ -244,6 +245,7 @@ def raise_alarm(
     severity: str = "mid",
     details: dict | str | None = None,
     alert_type: str = "correlation",
-    fk_msg_id: int | None = None
+    fk_msg_id: int | None = None,
+    use_case_id: int | None = None
 ) -> dict:
-    return alarm_system.raise_alarm(case_name, source_ip, severity, details, alert_type, fk_msg_id)
+    return alarm_system.raise_alarm(case_name, source_ip, severity, details, alert_type, fk_msg_id, use_case_id)

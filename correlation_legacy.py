@@ -145,7 +145,8 @@ def store_for_key(entity_key, message_id, timestamp=None, count=1, raw_line=None
 
     print(f"DEBUG: Stored ip={entity_key} msg_id={mid} count={bucket[mid]['count']} last_seen={bucket[mid]['last_seen']}")
 
-def raise_correlation_alarm(case_name, entity_key=None, severity='high', details=None, fk_msg_id=None):
+def raise_correlation_alarm(case_name, entity_key=None, severity='high', details=None,
+                            fk_msg_id=None, use_case_id=None):
 
     return alarm_system.raise_alarm(
         case_name=case_name,
@@ -153,7 +154,8 @@ def raise_correlation_alarm(case_name, entity_key=None, severity='high', details
         severity=severity,
         details=details,
         alert_type='correlation',
-        fk_msg_id=fk_msg_id
+        fk_msg_id=fk_msg_id,
+        use_case_id=use_case_id
     )
 
 def _artifact_candidate(rule_message) -> str:
@@ -298,7 +300,8 @@ def evaluate_correlation(entity_key: str = None, time_window_seconds: int = 300)
                     entity_key=key,
                     severity=uc.get('severity', 'high'),
                     details={'case_name': case_name, 'entity': key, 'entity_field': uc['entity_field'], 'sequence': expected_msg_ids},
-                    fk_msg_id=None
+                    fk_msg_id=None,
+                    use_case_id=case_id
                 )
                 print('[ALERT-ID result]', result)
 

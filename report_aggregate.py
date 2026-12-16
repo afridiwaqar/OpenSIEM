@@ -6,13 +6,15 @@
 # Incremental hourly roll-up of log volume, used by the Reports page.
 #
 # Reports must never scan the message table (hundreds of millions of rows). This job
-# walks forward through it ONCE, in id-bounded chunks, adding each hour's counts per
-# system (and a keyword-based severity split) to report_hourly: a few hundred rows
-# per day. Run it every 10 minutes from a systemd timer; it picks up where it stopped.
+# walks forward through it in id-bounded chunks, adding each hour's counts per system
+# (and keyword-based severity split) to report_hourly, plus editable regex categories
+# to report_hourly_cat. Run it every 10 minutes from a systemd timer; it picks up where
+# each roll-up stopped.
 #
 #   python3 report_aggregate.py                # catch up (first run: last 7 days)
 #   python3 report_aggregate.py --days 30      # first run only: backfill 30 days
-#   python3 report_aggregate.py --reset        # throw away the roll-up and rebuild it
+#   python3 report_aggregate.py --reset        # throw away both roll-ups and rebuild them
+#   python3 report_aggregate.py --reset-categories --category-days 90  # off-hours category backfill
 #
 # Design notes
 #  * Progress is a calendar id (message.date). Calendar rows are written at ingest time and ids only
@@ -22,6 +24,8 @@
 #  * Restored (rehydrated) rows have negative calendar ids and are never counted: they are old
 #    data coming back, not new activity.
 #  * Each chunk and its watermark commit in ONE transaction, so a crash can never double-count.
+#  * Category counts have a separate watermark so they can be backfilled without replaying
+#    or double-counting the existing volume roll-up. A 90-day category backfill can be slow.
 import sys, json, argparse, logging, configparser
 import psycopg2
 
@@ -44,6 +48,26 @@ def sev_case(col='m.message'):
         likes = ' OR '.join(f"{col} ILIKE '%%{w}%%'" for w in words)
         parts.append(f"WHEN ({likes}) THEN '{level}'")
     return "(CASE " + ' '.join(parts) + " ELSE 'info' END)"
+
+def category_aggregate_sql(categories):
+    case = "CASE " + ' '.join("WHEN m.message ~* %s THEN %s" for _ in categories) + " ELSE NULL END"
+    sql = f"""
+    INSERT INTO report_hourly_cat AS r (hour, device_ip, category, n)
+    SELECT date_trunc('hour', c.date + c."time"),
+           COALESCE(d.device_ip, 'unknown'),
+           x.category,
+           count(*)
+      FROM (SELECT m.date, m.device_id, {case} AS category
+              FROM message m WHERE m.date > %s AND m.date <= %s) x
+      JOIN device   d ON d.device_id = x.device_id
+      JOIN calendar c ON c.data_id   = x.date
+     WHERE x.category IS NOT NULL
+     GROUP BY 1, 2, 3
+    ON CONFLICT (hour, device_ip, category) DO UPDATE
+       SET n = r.n + EXCLUDED.n
+    """
+    params = [value for code, pattern in categories for value in (pattern, code)]
+    return sql, params
 
 AGG_SQL = f"""
 INSERT INTO report_hourly AS r (hour, device_ip, events, critical, high, mid)
@@ -82,13 +106,19 @@ def set_state(cur, key, value):
     cur.execute("""INSERT INTO report_state (key, value, updated_at) VALUES (%s, %s, now())
                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()""", (key, str(value)))
 
-def run(days, max_chunks, reset):
+def run(days, max_chunks, reset, category_days=7, reset_categories=False):
     conn = connect(); cur = conn.cursor()
     if not scalar(cur, "SELECT pg_try_advisory_lock(%s)", (ADVISORY_KEY,)):
         return {'ok': True, 'skipped': 'another aggregation run is in progress'}
     try:
         if reset:
-            cur.execute("TRUNCATE report_hourly"); cur.execute("DELETE FROM report_state WHERE key LIKE 'hourly_%'"); conn.commit()
+            cur.execute("TRUNCATE report_hourly, report_hourly_cat")
+            cur.execute("DELETE FROM report_state WHERE key LIKE 'hourly_%'")
+            conn.commit()
+        elif reset_categories:
+            cur.execute("TRUNCATE report_hourly_cat")
+            cur.execute("DELETE FROM report_state WHERE key LIKE 'hourly_cat_%'")
+            conn.commit()
 
         upper = scalar(cur, """SELECT data_id FROM calendar
                                 WHERE data_id > 0 AND (date + "time") <= now()::timestamp - make_interval(mins => %s)
@@ -105,23 +135,59 @@ def run(days, max_chunks, reset):
             last = (lo if lo is not None else upper) - 1
         last = int(last)
 
+        cur.execute("SELECT code, pattern FROM report_categories WHERE enabled ORDER BY priority, code")
+        categories = cur.fetchall()
+        cat_last = get_state(cur, 'hourly_cat_last_cal_id')
+        cat_first_run = cat_last is None
+        if cat_first_run:
+            cat_lo = scalar(cur, """SELECT data_id FROM calendar
+                                     WHERE data_id > 0 AND (date + "time") >= now()::timestamp - make_interval(days => %s)
+                                     ORDER BY (date + "time") ASC LIMIT 1""", (max(0, category_days),))
+            cat_last = (cat_lo if cat_lo is not None else upper) - 1
+            if cat_lo is not None:
+                cat_from = scalar(cur, 'SELECT (date + "time") FROM calendar WHERE data_id = %s', (cat_lo,))
+            else:
+                cat_from = scalar(cur, """SELECT (date + "time") FROM calendar
+                                           WHERE data_id <= %s AND data_id > 0
+                                           ORDER BY data_id DESC LIMIT 1""", (upper,))
+            set_state(cur, 'hourly_cat_data_from', cat_from)
+        cat_last = int(cat_last)
+
         chunks = 0
-        while last < upper and (max_chunks is None or chunks < max_chunks):
-            hi = min(last + CHUNK_IDS, upper)
-            cur.execute(AGG_SQL, (last, hi))
-            set_state(cur, 'hourly_last_cal_id', hi)
+        while (last < upper or cat_last < upper) and (max_chunks is None or chunks < max_chunks):
+            if last < upper:
+                hi = min(last + CHUNK_IDS, upper)
+                cur.execute(AGG_SQL, (last, hi))
+                last = hi
+                set_state(cur, 'hourly_last_cal_id', hi)
+            if cat_last < upper:
+                cat_hi = min(cat_last + CHUNK_IDS, upper)
+                if categories:
+                    cat_sql, cat_params = category_aggregate_sql(categories)
+                    cur.execute(cat_sql, (*cat_params, cat_last, cat_hi))
+                cat_last = cat_hi
+                set_state(cur, 'hourly_cat_last_cal_id', cat_hi)
+                cat_data_to = scalar(cur, """SELECT (date + "time") FROM calendar
+                                               WHERE data_id <= %s AND data_id > 0
+                                               ORDER BY data_id DESC LIMIT 1""", (cat_last,))
+                if cat_data_to is not None:
+                    set_state(cur, 'hourly_cat_data_to', cat_data_to)
             conn.commit()                     # chunk and watermark land together, or not at all
-            last = hi; chunks += 1
-            logging.info(f"aggregated calendar ids up to {hi} (target {upper})")
+            chunks += 1
+            logging.info(f"aggregated log roll-ups through calendar ids {last}/{cat_last} (target {upper})")
 
         done = (last >= upper)
         if done:
             data_to = scalar(cur, 'SELECT (date + "time") FROM calendar WHERE data_id = %s', (last,))
             set_state(cur, 'hourly_data_to', data_to)
             cur.execute("DELETE FROM report_hourly WHERE hour < now()::timestamp - make_interval(days => %s)", (RETENTION_DAYS,))
+        cat_done = cat_last >= upper
+        if cat_done:
+            cur.execute("DELETE FROM report_hourly_cat WHERE hour < now()::timestamp - make_interval(days => %s)", (RETENTION_DAYS,))
         set_state(cur, 'hourly_updated_at', scalar(cur, "SELECT now()::timestamp(0)"))
         conn.commit()
-        return {'ok': True, 'chunks': chunks, 'up_to_date': done, 'last_cal_id': last, 'first_run': first_run}
+        return {'ok': True, 'chunks': chunks, 'up_to_date': done and cat_done, 'last_cal_id': last,
+                'category_last_cal_id': cat_last, 'first_run': first_run, 'category_first_run': cat_first_run}
     finally:
         try: cur.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_KEY,)); conn.commit()
         except Exception: pass
@@ -133,8 +199,12 @@ if __name__ == '__main__':
     ap.add_argument('--days', type=int, default=7, help='first run only: how far back to backfill')
     ap.add_argument('--max-chunks', type=int, default=None)
     ap.add_argument('--reset', action='store_true')
+    ap.add_argument('--category-days', type=int, default=7,
+                    help='first category run/backfill only: how far back to scan')
+    ap.add_argument('--reset-categories', action='store_true',
+                    help='rebuild only category counts (use with --category-days, off-hours)')
     a = ap.parse_args()
     try:
-        print(json.dumps(run(a.days, a.max_chunks, a.reset)))
+        print(json.dumps(run(a.days, a.max_chunks, a.reset, a.category_days, a.reset_categories)))
     except Exception as e:
         logging.exception('aggregation failed'); print(json.dumps({'ok': False, 'error': str(e)})); sys.exit(1)

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chronicler • SOC Operations</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/dashboard.css">
+  <style>
+    :root { --bg:#0f1521; --line:#1c2434; --ink:#d6e3f3; --muted:#8a94a6; --head:#c8dff5; --info:#6ea8fe; --warn:#ffd66e; --bad:#ff7b7b; --good:#7ecb7e; }
+    .toolbar { display:flex; gap:9px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); align-items:center; flex-wrap:wrap; }
+    .toolbar select,.toolbar input,.toolbar button { padding:7px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); font-size:13px; }
+    .toolbar button { cursor:pointer; background:#1c2434; border-color:#2a3550; }
+    .toolbar button.primary { background:#1a3a5c; border-color:#2a5a8c; }
+    .toolbar .sp { flex:1; }
+    #customRange { display:none; align-items:center; gap:5px; }
+    .page { max-width:1250px; margin:16px auto 40px; padding:0 14px; color:var(--ink); }
+    .head { border-bottom:2px solid #2a5a8c; padding:0 0 10px; margin-bottom:14px; }
+    .head h1 { margin:2px 0 4px; font-size:26px; color:var(--head); }
+    .meta,.note { color:var(--muted); font-size:12px; line-height:1.55; }
+    .page h2 { font-size:15px; color:var(--head); margin:22px 0 8px; text-transform:uppercase; letter-spacing:.05em; }
+    .cards { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+    .card { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+    .card label { display:block; font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
+    .card strong { display:block; font-size:25px; color:var(--head); margin-top:3px; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    .chart { height:270px; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; }
+    table.rp { width:100%; border-collapse:collapse; background:var(--bg); border:1px solid var(--line); }
+    table.rp th,table.rp td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:left; font-size:13px; }
+    table.rp th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; white-space:nowrap; }
+    table.rp .n { text-align:right; font-variant-numeric:tabular-nums; }
+    table.rp a { color:var(--info); text-decoration:none; } table.rp a:hover { text-decoration:underline; }
+    .empty { color:var(--muted); font-style:italic; padding:10px; }
+    .banner { margin:8px 0; padding:9px 12px; border-radius:6px; font-size:13px; background:#2a0808; border:1px solid #8b1a1a; color:#ff9a9a; }
+    .tag { display:inline-block; padding:2px 7px; border-radius:10px; background:#1c2434; color:var(--muted); font-size:11px; }
+    .tag.warn { color:var(--warn); } .tag.bad { color:var(--bad); }
+    .heat th,.heat td { text-align:center!important; min-width:28px; padding:4px!important; font-size:11px!important; }
+    .heat td { color:#fff; }
+    .method { color:var(--muted); font-size:12px; line-height:1.6; border-top:1px solid var(--line); margin-top:26px; padding-top:10px; }
+    @media(max-width:900px) { .cards { grid-template-columns:repeat(2,1fr); } .grid2 { grid-template-columns:1fr; } }
+    @media print {
+      :root { --bg:#fff; --line:#d5dbe6; --ink:#1b2433; --muted:#5a6678; --head:#0f2a4a; }
+      body { background:#fff!important; color:#1b2433!important; } .top-nav,.toolbar { display:none!important; }
+      .page { max-width:none; margin:0; padding:0; } .card,table.rp,.chart { background:#fff!important; }
+      section,table.rp tr { break-inside:avoid; } @page { margin:14mm; }
+    }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <nav class="top-nav">
+    <a href="/">Dashboard</a><a href="/correlation.html">Correlation Rules</a><a href="/alerts.html">Alerts</a>
+    <a href="/logs.html">Logs</a><a class="active" href="/reports.html">Reports</a><a href="/archive.html">Archive</a>
+  </nav>
+  <section class="toolbar">
+    <label>Period
+      <select id="rangeSel">
+        <option value="7d" selected>Last 7 days</option><option value="30d">Last 30 days</option>
+        <option value="90d">Last 90 days</option><option value="180d">Last 180 days</option>
+        <option value="365d">Last 365 days</option><option value="this_month">This month so far</option>
+        <option value="last_month">Last month</option><option value="custom">Custom…</option>
+      </select>
+    </label>
+    <span id="customRange"><input type="date" id="fromD"> to <input type="date" id="toD"></span>
+    <button id="goBtn" class="primary">Update</button><span class="sp"></span>
+    <button id="printBtn">Print / save PDF</button>
+  </section>
+  <main class="page">
+    <div id="banner"></div>
+    <header class="head">
+      <div class="meta" id="org"></div><h1>SOC Operations Report</h1>
+      <div id="period">Loading…</div><div class="meta" id="generated"></div>
+    </header>
+    <section><h2>Detection landscape</h2><div class="cards" id="headline"></div></section>
+    <section class="grid2">
+      <div><h2>Alerts by severity over time</h2><div class="chart"><canvas id="trend"></canvas></div></div>
+      <div><h2>Alerts by type</h2><div id="types"></div><h2>Alerts by severity</h2><div id="severity"></div>
+        <h2>Hour × weekday heatmap</h2><div class="note">Blue shows alert volume; red marks hours with acknowledgements missing their target (hover for counts).</div><div id="heatmap"></div></div>
+    </section>
+    <section><h2>Rule effectiveness and tuning</h2><div class="note" id="ruleThreshold"></div><div id="rules"></div>
+      <h2>Silent rules — review candidates, not automatic removals</h2><div id="silent"></div>
+    </section>
+    <section class="grid2">
+      <div><h2>Affected systems and repeat targets</h2><div id="systems"></div></div>
+      <div><h2>Highest recurring alerts</h2><div id="recurrence"></div></div>
+    </section>
+    <section><h2>Authentication activity by system</h2><div id="auth"></div></section>
+    <section><h2>Windows security events by system</h2><div id="windows"></div></section>
+    <section><h2>Configured log categories</h2><div class="note">Patterns are editable in <code>report_categories</code>; changing a pattern requires rebuilding category history.</div><div id="logCategories"></div></section>
+    <section class="grid2">
+      <div><h2>Threat indicators hit</h2><div id="indicators"></div><h2>New indicators added</h2><div id="newIndicators"></div></div>
+      <div><h2>Hits by feed</h2><div id="feeds"></div></div>
+    </section>
+    <section><h2>ATT&amp;CK technique coverage</h2><div id="attackSummary"></div><div id="coverage"></div><h2>Rule-to-tactic map</h2><div id="attackMap"></div></section>
+    <section><h2>Daily volume anomalies</h2><div class="note">Completed days only. A candidate is at least 2× or at most ½ the preceding 7-day mean, with a difference of at least 3 standard deviations and 20 events.</div><div id="anomalies"></div></section>
+    <section><h2>Investigation queue — up to 10 items</h2><div id="investigations"></div></section>
+    <section class="method">
+      <b>Definitions and limitations.</b> Alert counts are detections raised during the selected period; recurring means the alert's current consolidated count is greater than one.
+      Rule alerts are raised during the period, while hits and closure metrics use occurrence and resolution activity in the period.
+      False-positive percentages are hidden unless at least five alerts were closed. Noisy candidates require at least the higher of 10 alerts or the rules' 75th-percentile volume, at least five closed alerts, and a false-positive share of 50% or more; these are tuning prompts, not rankings.
+      The rule's v2 window, cooldown and threshold settings are shown where configured. Silent means no alert in 90 days, not that a rule is useless.
+      Authentication categories use editable message regexes and an hourly roll-up; changing a pattern requires a category rebuild. Initial category backfill can be run off-hours with
+      <code>python3 report_aggregate.py --reset-categories --category-days 90</code>.
+      Source IP is the system that emitted the log, not necessarily the attacker. Volume anomalies use completed calendar days.
+      ATT&amp;CK mappings are editable in <code>rule_tactic_map</code>; Clear Windows Event Logs is currently mapped to T1685.005.
+    </section>
+  </main>
+  <script src="/soc.js"></script>
+</body>
+</html>
