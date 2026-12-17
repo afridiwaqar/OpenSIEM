@@ -6,6 +6,7 @@
 import smtplib
 import configparser
 import logging
+import html as html_lib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime
@@ -82,9 +83,58 @@ class AlarmSystem:
     def _generate_alert_id(self, prefix: str = "AL") -> str:
         return prefix + secrets.token_hex(6).upper()
 
-    def _send_email_notification(self, subject: str, body: str, severity: str) -> bool:
+    def _record_delivery(self, alert_id, channel, recipient, status, error=None):
+        conn = None
+        try:
+            conn = self._conn()
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO notification_log
+                       (alert_id,channel,recipient,status,error_message)
+                       VALUES (%s,%s,%s,%s,%s) RETURNING delivery_id""",
+                    (alert_id, channel, recipient, status, error)
+                )
+                delivery_id = cur.fetchone()[0]
+            conn.commit()
+            return delivery_id
+        except Exception as e:
+            log.error("Could not record %s notification delivery: %s", channel, e)
+            if conn:
+                conn.rollback()
+            return None
+        finally:
+            if conn:
+                conn.close()
+
+    def _finish_delivery(self, delivery_id, status, error=None):
+        if delivery_id is None:
+            return
+        conn = None
+        try:
+            conn = self._conn()
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE notification_log
+                          SET status=%s,
+                              delivered_at=CASE WHEN %s='sent' THEN now() ELSE delivered_at END,
+                              error_message=%s
+                        WHERE delivery_id=%s""",
+                    (status, status, error, delivery_id)
+                )
+            conn.commit()
+        except Exception as e:
+            log.error("Could not update notification delivery %s: %s", delivery_id, e)
+            if conn:
+                conn.rollback()
+        finally:
+            if conn:
+                conn.close()
+
+    def _send_email_notification(self, subject: str, body: str, severity: str, alert_id=None) -> bool:
         if not self.email_enabled or not self.admin_emails or not self.sender_email:
             return False
+        recipient = ', '.join(self.admin_emails)
+        delivery_id = self._record_delivery(alert_id, 'email', recipient, 'queued')
         try:
             msg = MIMEMultipart()
             msg['From'] = self.sender_email
@@ -96,7 +146,7 @@ class AlarmSystem:
               <div style="background-color:#cc3333;color:#fff;padding:14px;border-radius:5px;">
                 <h3 style="margin:0;">Security Alert: {severity.upper()}</h3>
               </div>
-              <pre style="background:#f7f7f7;border-left:4px solid #ccc;padding:12px;white-space:pre-wrap;">{body}</pre>
+              <pre style="background:#f7f7f7;border-left:4px solid #ccc;padding:12px;white-space:pre-wrap;">{html_lib.escape(str(body))}</pre>
             </body></html>
             """
             msg.attach(MIMEText(html, 'html'))
@@ -108,9 +158,11 @@ class AlarmSystem:
                     server.login(self.sender_email, self.sender_password)
                 server.send_message(msg)
             self.stats['email_sent'] += 1
+            self._finish_delivery(delivery_id, 'sent')
             return True
         except Exception as e:
             log.warning("Email send failed: %s", e)
+            self._finish_delivery(delivery_id, 'failed', str(e))
             return False
 
     def _find_existing_alert(self, cur, alert_type: str, case_name: str, source_ip: str):
@@ -202,9 +254,18 @@ class AlarmSystem:
                                   %s
                              FROM login
                             WHERE is_active = true
-                              AND role IN ('admin', 'analyst')""",
+                              AND role IN ('admin', 'analyst')
+                           RETURNING id, user_id""",
                         (f"New {sev.upper()} alert: {case_name}", new_id)
                     )
+                    for notification_id, user_id in cur.fetchall():
+                        cur.execute(
+                            """INSERT INTO notification_log
+                               (notification_id,alert_id,channel,recipient,status,delivered_at)
+                               VALUES (%s,%s,'ui',%s,'sent',now())
+                               ON CONFLICT (notification_id) WHERE notification_id IS NOT NULL DO NOTHING""",
+                            (notification_id, new_id, str(user_id))
+                        )
                 except Exception as e:
                     log.debug("Bell notification insert failed (non-fatal): %s", e)
 
@@ -220,7 +281,7 @@ class AlarmSystem:
                 try:
                     subject = f"{case_name} [{alert_type}]"
                     body = admin_note_json
-                    self._send_email_notification(subject, body, sev)
+                    self._send_email_notification(subject, body, sev, new_id)
                 except Exception as e:
                     log.debug("Email attempt failed (non-fatal): %s", e)
 

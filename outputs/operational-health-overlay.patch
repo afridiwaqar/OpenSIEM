@@ -1,0 +1,3478 @@
+--- /dev/null
++++ b/chronicler/api/health_config.php
+@@ -0,0 +1,141 @@
++<?php
++require_once __DIR__ . '/../config/db.php';
++
++header('Content-Type: application/json');
++header('Cache-Control: no-store');
++
++function health_config_fail(int $status, string $message): void {
++    http_response_code($status);
++    echo json_encode(['ok' => false, 'error' => $message]);
++    exit;
++}
++function health_config_is_list(array $value): bool {
++    $i = 0;
++    foreach ($value as $key => $_) {
++        if ($key !== $i++) return false;
++    }
++    return true;
++}
++
++if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET') health_config_fail(405, 'Method not allowed');
++$headers = function_exists('getallheaders') ? getallheaders() : [];
++$authorization = $headers['Authorization'] ?? $headers['authorization'] ?? ($_SERVER['HTTP_AUTHORIZATION'] ?? '');
++if (!preg_match('/^Bearer ([A-Za-z0-9._~-]{32,200})$/', $authorization, $match))
++    health_config_fail(401, 'Bearer token required');
++$hostName = trim((string)($_GET['host'] ?? ''));
++if ($hostName === '' || strlen($hostName) > 160) health_config_fail(400, 'A valid host name is required');
++
++$db = pdo();
++try {
++    $tokenHash = hash('sha256', $match[1]);
++    $st = $db->prepare(
++        "SELECT entity_prefix,bound_host,max_batch FROM health_ingest_token WHERE token_hash=? AND enabled=true"
++    );
++    $st->execute([$tokenHash]);
++    $token = $st->fetch(PDO::FETCH_ASSOC);
++    if (!$token || !str_starts_with($hostName, (string)$token['entity_prefix'])
++        || ($token['bound_host'] !== null && $token['bound_host'] !== $hostName))
++        health_config_fail(401, 'Invalid token or host scope');
++
++    $st = $db->prepare(
++        "SELECT entity_id,tags FROM health_entity
++          WHERE kind='host' AND name=? AND expected AND retired_at IS NULL"
++    );
++    $st->execute([$hostName]);
++    $host = $st->fetch(PDO::FETCH_ASSOC);
++    $hostId = $host ? (int)$host['entity_id'] : null;
++    $tags = $host ? (is_array($host['tags']) ? $host['tags'] : json_decode($host['tags'], true)) : [];
++    if (!is_array($tags)) $tags = [];
++
++    $st = $db->query(
++        "SELECT scope_kind,scope_key,tag_key,tag_value,entity_id,config,updated_at
++           FROM health_collector_config WHERE enabled ORDER BY config_id"
++    );
++    $rows = $st->fetchAll(PDO::FETCH_ASSOC);
++    $layers = [];
++    foreach ($rows as $row) {
++        $matches = $row['scope_kind'] === 'global'
++            || ($row['scope_kind'] === 'host' && $hostId !== null && (int)$row['entity_id'] === $hostId)
++            || ($row['scope_kind'] === 'tag' && isset($tags[$row['tag_key']])
++                && (string)$tags[$row['tag_key']] === (string)$row['tag_value']);
++        if ($matches) {
++            $config = is_array($row['config']) ? $row['config'] : json_decode($row['config'], true);
++            if (!is_array($config)) health_config_fail(500, 'Stored collector configuration is invalid');
++            $layers[] = ['kind' => $row['scope_kind'], 'key' => $row['scope_key'], 'config' => $config];
++        }
++    }
++    usort($layers, static function ($a, $b) {
++        $priority = ['global' => 0, 'tag' => 1, 'host' => 2];
++        return $priority[$a['kind']] <=> $priority[$b['kind']];
++    });
++
++    $config = [];
++    $merge = static function (array $left, array $right) use (&$merge): array {
++        foreach ($right as $key => $value) {
++            if (is_array($value) && isset($left[$key]) && is_array($left[$key])
++                && !health_config_is_list($value) && !health_config_is_list($left[$key])) {
++                $left[$key] = $merge($left[$key], $value);
++            } else {
++                $left[$key] = $value;
++            }
++        }
++        return $left;
++    };
++    foreach ($layers as $layer) $config = $merge($config, $layer['config']);
++
++    $allowed = ['identity','resources','filesystems','network','services','processes',
++        'security_posture','security_events','agent_health','logs'];
++    $collectors = $config['collectors'] ?? [];
++    if (!is_array($collectors) || (health_config_is_list($collectors) && count($collectors) > 0))
++        health_config_fail(500, 'Collector configuration must be an object');
++    foreach ($collectors as $name => $settings) {
++        if (!in_array($name, $allowed, true) || !is_array($settings))
++            health_config_fail(500, 'Stored configuration contains an unsupported collector');
++        $interval = (int)($settings['interval_seconds'] ?? 300);
++        if ($interval < 30 || $interval > 86400)
++            health_config_fail(500, "Invalid interval for collector '$name'");
++        if (isset($settings['max_items']) && ((int)$settings['max_items'] < 1 || (int)$settings['max_items'] > 256))
++            health_config_fail(500, "Invalid item cap for collector '$name'");
++        if (isset($settings['sources']) && (!is_array($settings['sources']) || count($settings['sources']) > 100))
++            health_config_fail(500, "Invalid source allowlist for collector '$name'");
++    }
++    $metricBudget = 0;
++    $enabledCollectors = 0;
++    $servicesEnabled = false;
++    foreach ($collectors as $name => $settings) {
++        if (($settings['enabled'] ?? false) !== true) continue;
++        $enabledCollectors++;
++        $items = (int)($settings['max_items'] ?? 64);
++        $metricBudget += match ($name) {
++            'resources' => 8,
++            'filesystems' => 2 * $items,
++            'network' => 5 * $items + 1,
++            'services' => $items,
++            'processes' => 2,
++            'security_posture' => 4,
++            'security_events' => empty($settings['sources']) ? 0 : 22,
++            'agent_health' => 5,
++            default => 0,
++        };
++        if ($name === 'services') $servicesEnabled = true;
++    }
++    $metricBudget += $enabledCollectors;
++    if ($servicesEnabled) $metricBudget += 32;
++    if ($metricBudget > (int)$token['max_batch'])
++        health_config_fail(500, 'Enabled collector limits exceed this token batch budget');
++    $version = hash('sha256', json_encode($layers, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
++    $db->prepare("UPDATE health_ingest_token SET last_used_at=now() WHERE token_hash=?")->execute([$tokenHash]);
++    echo json_encode([
++        'ok' => true,
++        'schema_version' => 1,
++        'config_version' => substr($version, 0, 20),
++        'collectors' => $collectors,
++        'fetched_at' => gmdate(DATE_ATOM),
++    ], JSON_THROW_ON_ERROR);
++} catch (PDOException $e) {
++    error_log('health config fetch failed: ' . $e->getMessage());
++    health_config_fail(500, 'Collector configuration unavailable');
++} catch (JsonException $e) {
++    error_log('health config serialization failed: ' . $e->getMessage());
++    health_config_fail(500, 'Collector configuration unavailable');
++}
+--- a/chronicler/api/health_ingest.php
++++ b/chronicler/api/health_ingest.php
+@@ -14,6 +14,18 @@
+     if ($value === null) throw new InvalidArgumentException("Invalid '$key' value");
+     return $value;
+ }
++function health_ingest_inventory_list(array $inventory, string $key, int $max = 1000): array {
++    $value = $inventory[$key] ?? [];
++    if (!is_array($value) || count($value) > $max) {
++        throw new InvalidArgumentException("Invalid or oversized inventory field '$key'");
++    }
++    foreach ($value as $item) {
++        if (!is_scalar($item) || strlen((string)$item) > 255) {
++            throw new InvalidArgumentException("Invalid value in inventory field '$key'");
++        }
++    }
++    return array_values($value);
++}
+ 
+ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') health_ingest_fail(405, 'Method not allowed');
+ 
+@@ -33,8 +45,11 @@
+     health_ingest_fail(400, 'Expected a JSON object with a samples array');
+ $body['samples'] = $body['samples'] ?? [];
+ $body['retire'] = $body['retire'] ?? [];
++$body['host'] = $body['host'] ?? [];
+ if (!is_array($body['samples']) || !is_array($body['retire']) ||
+-    (count($body['samples']) === 0 && count($body['retire']) === 0))
++    !is_array($body['host']) ||
++    (count($body['samples']) === 0 && count($body['retire']) === 0
++        && empty($body['inventory'])))
+     health_ingest_fail(400, 'Provide samples and/or entities to retire');
+ 
+ $db = pdo();
+@@ -51,7 +66,7 @@
+ };
+ 
+ try {
+-    $st = $db->prepare("SELECT description, entity_prefix, max_entities, max_batch, max_label_values
++    $st = $db->prepare("SELECT description, entity_prefix, bound_host, max_entities, max_batch, max_label_values
+                           FROM health_ingest_token WHERE token_hash = ? AND enabled = true");
+     $st->execute([$tokenHash]);
+     $policy = $st->fetch(PDO::FETCH_ASSOC);
+@@ -59,12 +74,52 @@
+ 
+     if (count($body['samples']) + count($body['retire']) > (int)$policy['max_batch'])
+         health_ingest_fail(413, 'Batch size outside token limits');
++    $hostName = trim((string)($body['host']['name'] ?? ''));
++    if ($hostName === '') {
++        foreach ($body['samples'] as $item) {
++            if (($item['entity']['kind'] ?? '') === 'host') {
++                $hostName = trim((string)($item['entity']['name'] ?? ''));
++                break;
++            }
++        }
++    }
++    if ($hostName === '' || !str_starts_with($hostName, (string)$policy['entity_prefix']))
++        throw new InvalidArgumentException('A scoped host identity is required');
+ 
+     $metricDefs = [];
+     foreach ($db->query("SELECT metric_code, metric_type FROM health_metric_def WHERE enabled = true")->fetchAll(PDO::FETCH_ASSOC) as $row)
+         $metricDefs[$row['metric_code']] = $row['metric_type'];
+ 
+     $db->beginTransaction();
++    $boundHostStmt = $db->prepare(
++        "SELECT bound_host FROM health_ingest_token WHERE token_hash=? AND enabled=true FOR UPDATE"
++    );
++    $boundHostStmt->execute([$tokenHash]);
++    $boundHost = $boundHostStmt->fetchColumn();
++    if ($boundHost === false) throw new InvalidArgumentException('Token is no longer enabled');
++    if ($boundHost === null) {
++        $db->prepare("UPDATE health_ingest_token SET bound_host=? WHERE token_hash=?")
++            ->execute([$hostName,$tokenHash]);
++    } elseif ($boundHost !== $hostName) {
++        throw new InvalidArgumentException('Token is bound to a different host');
++    }
++    $sequence = isset($body['sequence']) ? filter_var($body['sequence'], FILTER_VALIDATE_INT) : null;
++    if (isset($body['schema_version']) && (int)$body['schema_version'] !== 1)
++        throw new InvalidArgumentException('Unsupported health payload schema version');
++    if ($sequence !== null && ($sequence === false || $sequence < 1))
++        throw new InvalidArgumentException('Sequence must be a positive integer');
++    if ($sequence !== null) {
++        $db->prepare("INSERT INTO health_agent_sequence(token_hash,last_sequence)
++                      VALUES (?,0) ON CONFLICT (token_hash) DO NOTHING")->execute([$tokenHash]);
++        $st = $db->prepare("SELECT last_sequence FROM health_agent_sequence WHERE token_hash=? FOR UPDATE");
++        $st->execute([$tokenHash]);
++        $lastSequence = $st->fetchColumn();
++        if ($lastSequence !== false && $sequence <= (int)$lastSequence) {
++            $db->rollBack();
++            echo json_encode(['ok' => true, 'accepted' => 0, 'duplicates' => 0, 'duplicate_sequence' => true]);
++            exit;
++        }
++    }
+     $entityStmt = $db->prepare("SELECT entity_id, tags::text, retired_at FROM health_entity
+                                  WHERE kind = ? AND name = ? AND host = ? FOR UPDATE");
+     $insertEntity = $db->prepare("INSERT INTO health_entity
+@@ -167,7 +222,7 @@
+             $valueNum = null; $valueText = null;
+             if ($metricType === 'state') {
+                 $valueText = strtolower(trim((string)$value));
+-                if (!in_array($valueText, ['up','down','healthy','degraded','failed','stopped','running','ok','success','unknown'], true))
++                if (!in_array($valueText, ['up','down','healthy','degraded','failed','stopped','running','ok','success','unknown','not_applicable'], true))
+                     throw new InvalidArgumentException("Invalid state value for '$code'");
+             } else {
+                 if (!is_numeric($value) || !is_finite((float)$value))
+@@ -215,6 +270,214 @@
+             $markRetiredMetrics->execute([$retiredId]);
+         }
+     }
++    $hostId = null;
++    if ($hostName !== '') {
++        if (!str_starts_with($hostName, (string)$policy['entity_prefix']))
++            throw new InvalidArgumentException('Host identity is outside this token prefix');
++        $hostTags = $body['host']['tags'] ?? [];
++        if (!is_array($hostTags) || count($hostTags) > 16)
++            throw new InvalidArgumentException('Invalid host tags');
++        foreach ($hostTags as $tagKey => $tagValue) {
++            if (!preg_match('/^[A-Za-z0-9_.-]{1,80}$/', (string)$tagKey)
++                || !is_string($tagValue) || $tagValue === '' || strlen($tagValue) > 160) {
++                throw new InvalidArgumentException('Invalid host tag');
++            }
++        }
++        $entityStmt->execute(['host',$hostName,$hostName]);
++        $existing = $entityStmt->fetch(PDO::FETCH_ASSOC);
++        if (!$existing) {
++            $distinctEntities->execute([$policy['entity_prefix'],$policy['entity_prefix']]);
++            if ((int)$distinctEntities->fetchColumn() >= (int)$policy['max_entities'])
++                throw new InvalidArgumentException('Token entity limit reached');
++        }
++        foreach ($hostTags as $key => $value) {
++            $tagCount->execute([$hostName,$key,$key,$value]);
++            if ((int)$tagCount->fetchColumn() === 0) {
++                $distinctTagValues->execute([$key,$hostName,$key]);
++                if ((int)$distinctTagValues->fetchColumn() >= (int)$policy['max_label_values'])
++                    throw new InvalidArgumentException("Tag value limit reached for '$key' on host");
++            }
++        }
++        $oldTags = $existing ? $existing['tags'] : null;
++        $newTags = json_encode($hostTags, JSON_THROW_ON_ERROR);
++        $insertEntity->execute(['host',$hostName,$hostName,$newTags,'true','true']);
++        $hostId = (int)$insertEntity->fetchColumn();
++        $nowText = gmdate('Y-m-d H:i:sP');
++        $touchEntity->execute([$nowText,$nowText,$hostId]);
++        if (!$existing) {
++            $insertChange->execute([$hostId,'appeared',null,$newTags]);
++        } elseif ($existing['retired_at'] !== null) {
++            $insertChange->execute([$hostId,'returned',$oldTags,$newTags]);
++        } elseif (json_decode($oldTags, true) !== $hostTags) {
++            $insertChange->execute([$hostId,'tags_changed',$oldTags,$newTags]);
++        }
++    }
++    $inventory = $body['inventory'] ?? [];
++    if (!is_array($inventory) || strlen(json_encode($inventory, JSON_THROW_ON_ERROR)) > 262144)
++        throw new InvalidArgumentException('Invalid or oversized host inventory');
++    if ($inventory && ($hostName === '' || $hostId === false || $hostId === null))
++        throw new InvalidArgumentException('Host inventory requires a matching host identity');
++    if ($hostId !== false && $hostId !== null && $inventory) {
++        $known = ['fqdn','ips','macs','os_name','os_version','os_build','kernel','architecture',
++            'virtualization','cpu_model','cpu_cores','ram_total_bytes','filesystems','timezone_name',
++            'boot_time','domain_name','agent_version','config_version'];
++        $unknown = array_diff(array_keys($inventory), array_merge($known, [
++            'local_users','privileged_group_members','installed_software','security_changes',
++            'top_process_names','listening_process_names','security_posture','security_event_counts',
++            'security_events_reason','log_sources_reason','collector_failures','inventory_reasons',
++            'local_user_count'
++        ]));
++        if ($unknown) throw new InvalidArgumentException('Inventory contains unsupported fields');
++        $ips = health_ingest_inventory_list($inventory, 'ips', 64);
++        $macs = health_ingest_inventory_list($inventory, 'macs', 64);
++        foreach ($ips as $ip) {
++            if (!filter_var($ip, FILTER_VALIDATE_IP))
++                throw new InvalidArgumentException('Invalid IP address in host inventory');
++        }
++        foreach ($macs as $mac) {
++            if (!preg_match('/^[A-Fa-f0-9:-]{11,23}$/', $mac))
++                throw new InvalidArgumentException('Invalid MAC address in host inventory');
++        }
++        $filesystems = $inventory['filesystems'] ?? [];
++        if (!is_array($filesystems) || count($filesystems) > 128)
++            throw new InvalidArgumentException('Invalid or oversized filesystem inventory');
++        foreach ($filesystems as $filesystem) {
++            if (!is_array($filesystem) || !is_string($filesystem['mount'] ?? null)
++                || !is_string($filesystem['type'] ?? null)
++                || strlen($filesystem['mount']) > 255 || strlen($filesystem['type']) > 80) {
++                throw new InvalidArgumentException('Invalid filesystem inventory item');
++            }
++        }
++        foreach (['fqdn'=>255,'os_name'=>120,'os_version'=>160,'os_build'=>160,'kernel'=>160,
++                  'architecture'=>60,'virtualization'=>120,'cpu_model'=>255,'timezone_name'=>100,
++                  'domain_name'=>255,'agent_version'=>80,'config_version'=>80] as $key => $limit) {
++            if (isset($inventory[$key]) &&
++                (!is_string($inventory[$key]) || strlen($inventory[$key]) > $limit)) {
++                throw new InvalidArgumentException("Invalid host inventory field '$key'");
++            }
++        }
++        foreach (['cpu_cores'=>4096,'ram_total_bytes'=>PHP_INT_MAX,'local_user_count'=>1000000] as $key => $limit) {
++            if (isset($inventory[$key]) &&
++                (filter_var($inventory[$key], FILTER_VALIDATE_INT) === false ||
++                 (int)$inventory[$key] < ($key === 'cpu_cores' ? 1 : 0) ||
++                 (int)$inventory[$key] > $limit)) {
++                throw new InvalidArgumentException("Invalid host inventory field '$key'");
++            }
++        }
++        if (isset($inventory['boot_time']) &&
++            (!is_string($inventory['boot_time']) || !date_create_immutable($inventory['boot_time']))) {
++            throw new InvalidArgumentException("Invalid host inventory field 'boot_time'");
++        }
++        $sensitive = [];
++        foreach (['local_users','privileged_group_members','installed_software','security_changes',
++                  'top_process_names','listening_process_names'] as $key) {
++            if (array_key_exists($key, $inventory)) {
++                $sensitive[$key] = health_ingest_inventory_list($inventory, $key, 1000);
++            }
++        }
++        foreach (['security_posture','security_event_counts'] as $key) {
++            if (array_key_exists($key, $inventory)) {
++                if (!is_array($inventory[$key]) || count($inventory[$key]) > 200) {
++                    throw new InvalidArgumentException("Invalid inventory field '$key'");
++                }
++                foreach ($inventory[$key] as $name => $value) {
++                    if (!preg_match('/^[A-Za-z0-9_.:-]{1,100}$/', (string)$name) ||
++                        ($key === 'security_posture'
++                            ? (!is_string($value) || !in_array($value, ['up','down','healthy','degraded','unknown','not_applicable'], true))
++                            : (!is_numeric($value) || !is_finite((float)$value) || (float)$value < 0))) {
++                        throw new InvalidArgumentException("Invalid value in inventory field '$key'");
++                    }
++                }
++                if (array_key_exists('inventory_reasons', $inventory)) {
++                    $reasons = $inventory['inventory_reasons'];
++                    if (!is_array($reasons) || count($reasons) > 32) {
++                        throw new InvalidArgumentException('Invalid inventory failure summary');
++                    }
++                    foreach ($reasons as $field => $reason) {
++                        if (!preg_match('/^[A-Za-z0-9_-]{1,60}$/', (string)$field)
++                            || !is_string($reason)
++                            || !in_array($reason, ['unsupported','permission_denied','timeout','unavailable','collector_error'], true)) {
++                            throw new InvalidArgumentException('Invalid inventory failure category');
++                        }
++                    }
++                    $sensitive['inventory_reasons'] = $reasons;
++                }
++                $sensitive[$key] = $inventory[$key];
++            }
++        }
++        if (array_key_exists('collector_failures', $inventory)) {
++            $failures = $inventory['collector_failures'];
++            if (!is_array($failures) || count($failures) > 16) {
++                throw new InvalidArgumentException('Invalid collector failure summary');
++            }
++            foreach ($failures as $collector => $reason) {
++                if (!preg_match('/^[A-Za-z0-9_-]{1,60}$/', (string)$collector)
++                    || !is_string($reason)
++                    || !in_array($reason, ['unsupported','permission_denied','timeout','unavailable','collector_error'], true)) {
++                    throw new InvalidArgumentException('Invalid collector failure category');
++                }
++            }
++            $sensitive['collector_failures'] = $failures;
++        }
++        if (isset($inventory['local_user_count']))
++            $sensitive['local_user_count'] = (int)$inventory['local_user_count'];
++        foreach (['security_events_reason','log_sources_reason'] as $key) {
++            if (array_key_exists($key, $inventory)) {
++                if (!is_string($inventory[$key]) || strlen($inventory[$key]) > 255) {
++                    throw new InvalidArgumentException("Invalid inventory field '$key'");
++                }
++                $sensitive[$key] = $inventory[$key];
++            }
++        }
++        $db->prepare(
++            "INSERT INTO health_host_inventory
++                (entity_id,fqdn,ips,macs,os_name,os_version,os_build,kernel,architecture,
++                 virtualization,cpu_model,cpu_cores,ram_total_bytes,filesystems,timezone_name,
++                 boot_time,domain_name,agent_version,config_version,sensitive_inventory,inventory_updated_at)
++               VALUES (?,?,?::jsonb,?::jsonb,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?,?,?,?::jsonb,now())
++               ON CONFLICT (entity_id) DO UPDATE SET
++                 fqdn=EXCLUDED.fqdn,ips=EXCLUDED.ips,macs=EXCLUDED.macs,os_name=EXCLUDED.os_name,
++                 os_version=EXCLUDED.os_version,os_build=EXCLUDED.os_build,kernel=EXCLUDED.kernel,
++                 architecture=EXCLUDED.architecture,virtualization=EXCLUDED.virtualization,
++                 cpu_model=EXCLUDED.cpu_model,cpu_cores=EXCLUDED.cpu_cores,
++                 ram_total_bytes=EXCLUDED.ram_total_bytes,filesystems=EXCLUDED.filesystems,
++                 timezone_name=EXCLUDED.timezone_name,boot_time=EXCLUDED.boot_time,
++                 domain_name=EXCLUDED.domain_name,agent_version=EXCLUDED.agent_version,
++                 config_version=EXCLUDED.config_version,sensitive_inventory=EXCLUDED.sensitive_inventory,
++                 inventory_updated_at=now()"
++        )->execute([
++            (int)$hostId, $inventory['fqdn'] ?? null, json_encode($ips, JSON_THROW_ON_ERROR),
++            json_encode($macs, JSON_THROW_ON_ERROR), $inventory['os_name'] ?? null,
++            $inventory['os_version'] ?? null, $inventory['os_build'] ?? null,
++            $inventory['kernel'] ?? null, $inventory['architecture'] ?? null,
++            $inventory['virtualization'] ?? null, $inventory['cpu_model'] ?? null,
++            $inventory['cpu_cores'] ?? null, $inventory['ram_total_bytes'] ?? null,
++            json_encode($filesystems, JSON_THROW_ON_ERROR), $inventory['timezone_name'] ?? null,
++            $inventory['boot_time'] ?? null, $inventory['domain_name'] ?? null,
++            $inventory['agent_version'] ?? null, $inventory['config_version'] ?? null,
++            json_encode($sensitive, JSON_THROW_ON_ERROR),
++        ]);
++    }
++    if ($sequence !== null) {
++        $senderTime = isset($body['sender_time']) ? date_create_immutable((string)$body['sender_time']) : false;
++        if (!$senderTime) throw new InvalidArgumentException('A valid sender_time is required with sequence');
++        $skew = $senderTime ? abs(time() - $senderTime->getTimestamp()) : null;
++        $db->prepare(
++            "INSERT INTO health_agent_sequence
++                (token_hash,entity_id,last_sequence,sender_time,received_at,clock_skew_seconds,agent_version,config_version)
++               VALUES (?,?,?,?::timestamptz,now(),?,?,?)
++               ON CONFLICT (token_hash) DO UPDATE SET entity_id=EXCLUDED.entity_id,
++                 last_sequence=EXCLUDED.last_sequence,sender_time=EXCLUDED.sender_time,
++                 received_at=now(),clock_skew_seconds=EXCLUDED.clock_skew_seconds,
++                 agent_version=EXCLUDED.agent_version,config_version=EXCLUDED.config_version,
++                 updated_at=now()"
++        )->execute([
++            $tokenHash, $hostId ?: null, $sequence,
++            $senderTime ? $senderTime->format('Y-m-d H:i:sP') : null, $skew,
++            substr((string)($body['agent_version'] ?? ''), 0, 80),
++            substr((string)($body['config_version'] ?? ''), 0, 80),
++        ]);
++    }
+     $db->prepare("UPDATE health_ingest_token SET last_used_at = now() WHERE token_hash = ?")->execute([$tokenHash]);
+     $db->prepare("INSERT INTO health_ingest_audit
+                   (token_hash,source_ip,accepted,rejected,reason) VALUES (?,?::inet,?,?,NULL)")
+--- a/chronicler/api/reports/health.php
++++ b/chronicler/api/reports/health.php
+@@ -5,6 +5,8 @@
+ 
+ require_login();
+ require_perm('read');
++$viewer = current_user();
++if (($viewer['role'] ?? '') !== 'admin') rpt_fail(403, 'Operational host inventory is restricted to administrators.');
+ header('Content-Type: application/json');
+ 
+ function health_rows(PDO $db, string $sql, array $params = []): array {
+@@ -47,9 +49,13 @@
+             SELECT e.entity_id,
+                    bool_or(s.current_state='down' AND s.last_sample_at >= now()-make_interval(secs=>d.stale_after_seconds)) AS has_down,
+                    bool_or(s.current_state='degraded' AND s.last_sample_at >= now()-make_interval(secs=>d.stale_after_seconds)) AS has_degraded,
+-                   bool_or(s.entity_id IS NULL OR s.current_state='unknown'
+-                           OR s.last_sample_at < now()-make_interval(secs=>d.stale_after_seconds)) AS has_unknown,
+-                   count(*) AS metric_count,
++                   bool_or(s.entity_id IS NULL OR
++                           (s.current_state <> 'not_applicable' AND
++                            (s.current_state='unknown'
++                             OR s.last_sample_at < now()-make_interval(secs=>d.stale_after_seconds)))) AS has_unknown,
++                   count(*) FILTER (WHERE s.entity_id IS NOT NULL
++                                      AND s.current_state <> 'not_applicable') AS metric_count,
++                   count(*) FILTER (WHERE s.current_state='not_applicable') AS not_applicable_metric_count,
+                    max(s.last_sample_at) AS latest_sample
+               FROM health_entity e JOIN expected_metrics em USING(entity_id)
+               JOIN health_metric_def d ON d.metric_code=em.metric_code AND d.enabled
+@@ -63,18 +69,26 @@
+                     WHEN COALESCE(ms.has_down,false) THEN 'down'
+                     WHEN COALESCE(ms.has_degraded,false) THEN 'degraded'
+                     WHEN COALESCE(ms.has_unknown,false) OR ms.entity_id IS NULL THEN 'unknown'
++                    WHEN ms.entity_id IS NOT NULL AND ms.metric_count=0
++                         AND ms.not_applicable_metric_count > 0 THEN 'not_applicable'
+                     ELSE 'healthy' END AS state
+           FROM health_entity e LEFT JOIN metric_states ms USING(entity_id)";
+     $summaryRows = health_rows($db, "WITH entity_states AS ($entitySql)
+-        SELECT count(*) FILTER (WHERE expected AND applicable) AS expected,
+-               count(*) FILTER (WHERE expected AND applicable AND last_seen_at >= $F) AS monitored,
++        SELECT count(*) FILTER (WHERE expected AND applicable AND state<>'not_applicable') AS expected,
++               count(*) FILTER (WHERE expected AND applicable AND state<>'not_applicable'
++                                      AND last_seen_at >= $F AND last_seen_at < $T) AS monitored,
+                count(*) FILTER (WHERE expected AND applicable AND state='healthy') AS healthy,
+                count(*) FILTER (WHERE expected AND applicable AND state='degraded') AS degraded,
+                count(*) FILTER (WHERE expected AND applicable AND state='down') AS down,
+                count(*) FILTER (WHERE expected AND applicable AND state='unknown') AS unknown,
+-               count(*) FILTER (WHERE NOT applicable) AS not_applicable
++               count(*) FILTER (WHERE expected AND (NOT applicable OR state='not_applicable')) AS not_applicable
+           FROM entity_states");
+     $counts = array_map('health_int', $summaryRows[0]);
++    $rollupCheck = $db->prepare(
++        "SELECT EXISTS(SELECT 1 FROM health_hourly WHERE hour >= ?::timestamptz AND hour < ?::timestamptz)"
++    );
++    $rollupCheck->execute([$F, $T]);
++    $hasRolledUpData = health_bool($rollupCheck->fetchColumn());
+     $groupHealthy = health_rows($db, "WITH entity_states AS ($entitySql)
+         SELECT kind || ' / ' || COALESCE(tags->>'environment','unspecified') AS \"group\",
+                count(*) FILTER (WHERE state='healthy') AS healthy,count(*) AS total
+@@ -86,7 +100,7 @@
+         $g['total'] = health_int($g['total']);
+     }
+     unset($g);
+-    $entityRows = health_rows($db, $entitySql . ' ORDER BY e.kind,e.name,e.host,e.entity_id LIMIT 500');
++    $entityRows = health_rows($db, $entitySql . ' ORDER BY e.kind,e.name,e.host,e.entity_id LIMIT 5000');
+     foreach ($entityRows as &$row) {
+         $row['tags'] = health_tags($row['tags']);
+         $row['expected'] = health_bool($row['expected']);
+@@ -95,17 +109,100 @@
+     unset($row);
+ 
+     $openIncidents = (int)$db->query("SELECT count(*) FROM health_state_event
+-        WHERE state='down' AND ended_at IS NULL")->fetchColumn();
++        WHERE state IN ('down','degraded','unknown') AND ended_at IS NULL")->fetchColumn();
+     $summary = [
+         'expected' => $counts['expected'], 'monitored' => $counts['monitored'],
+         'healthy' => $counts['healthy'], 'degraded' => $counts['degraded'], 'down' => $counts['down'],
+         'unknown' => $counts['unknown'], 'not_applicable' => $counts['not_applicable'],
++        'total_entities' => $counts['expected'] + $counts['not_applicable'],
+         'open_incidents' => $openIncidents,
+         'healthy_pct' => $counts['expected'] > 0 ? round(100 * $counts['healthy'] / $counts['expected'], 1) : null,
+         'unknown_pct' => $counts['expected'] > 0 ? round(100 * $counts['unknown'] / $counts['expected'], 1) : null,
+-        'evaluated' => $counts['expected'] > 0,
++        'evaluated' => $hasRolledUpData,
+         'healthy_by_group' => $groupHealthy,
+     ];
++    $stateEntities = ['healthy' => [], 'degraded' => [], 'down' => [], 'unknown' => [], 'not_applicable' => []];
++    $groupStates = [];
++    $hostCards = [];
++    $hostKeys = [];
++    $shared = [];
++    foreach ($entityRows as $r) {
++        if (!$r['expected']) continue;
++        $state = $r['state'];
++        $hostName = $r['kind'] === 'host' ? $r['name'] : ($r['host'] ?: '');
++        $stateEntity = [
++            'entity_id' => health_int($r['entity_id']), 'kind' => $r['kind'],
++            'name' => $r['name'], 'host' => $r['host'], 'host_name' => $hostName,
++            'state' => $state, 'since' => $r['latest_sample'],
++            'reason' => $state === 'unknown' ? 'No recent metric sample' : $state,
++            'tags' => $r['tags'],
++        ];
++        if (isset($stateEntities[$state]) && count($stateEntities[$state]) < 1000)
++            $stateEntities[$state][] = $stateEntity;
++        $groupName = $hostName !== '' ? 'Host · ' . $hostName
++            : (($r['tags']['role'] ?? null) ? 'Role · ' . $r['tags']['role']
++                : (($r['tags']['environment'] ?? null) ? 'Environment · ' . $r['tags']['environment'] : 'Shared / platform'));
++        if (!isset($groupStates[$groupName])) {
++            $groupStates[$groupName] = ['label' => $groupName, 'entities' => []];
++            foreach (array_keys($stateEntities) as $stateKey) {
++                $groupStates[$groupName][$stateKey] = 0;
++                $groupStates[$groupName]['entities'][$stateKey] = [];
++            }
++        }
++        if (isset($groupStates[$groupName][$state])) {
++            $groupStates[$groupName][$state]++;
++            if (count($groupStates[$groupName]['entities'][$state]) < 1000)
++                $groupStates[$groupName]['entities'][$state][] = $stateEntity;
++        }
++        if ($r['kind'] === 'host' && $r['expected'] && $r['applicable']) {
++            $hostCards[health_int($r['entity_id'])] = [
++                'entity_id' => health_int($r['entity_id']), 'name' => $r['name'], 'ip' => $r['host'],
++                'tags' => $r['tags'], 'state' => $state, 'last_seen_at' => $r['last_seen_at'],
++                'os' => $r['tags']['os_name'] ?? $r['tags']['os'] ?? null,
++                'agent_version' => $r['tags']['agent_version'] ?? null,
++                'counts' => ['down' => 0, 'degraded' => 0, 'unknown' => 0],
++                'expected_entities' => 0, 'healthy_entities' => 0, 'health_score_pct' => null,
++                'exceptions' => [],
++            ];
++            $hostKeys[$r['name']] = health_int($r['entity_id']);
++            if ($r['host'] !== '') $hostKeys[$r['host']] = health_int($r['entity_id']);
++        }
++    }
++    foreach ($entityRows as $r) {
++        if (!$r['expected'] || !$r['applicable']) continue;
++        $hostName = $r['kind'] === 'host' ? $r['name'] : ($r['host'] ?: '');
++        $hostId = $hostKeys[$hostName] ?? null;
++        if ($hostId === null) continue;
++        $hostCards[$hostId]['expected_entities']++;
++        if ($r['state'] === 'healthy') $hostCards[$hostId]['healthy_entities']++;
++    }
++    foreach ($hostCards as &$hostCard) {
++        if ($hostCard['expected_entities'] > 0) {
++            $hostCard['health_score_pct'] = round(
++                100 * $hostCard['healthy_entities'] / $hostCard['expected_entities'], 1
++            );
++        }
++    }
++    unset($hostCard);
++    uasort($groupStates, static fn($a, $b) => array_sum(array_intersect_key($b, array_flip(['down','degraded','unknown'])))
++        <=> array_sum(array_intersect_key($a, array_flip(['down','degraded','unknown']))) ?: strcmp($a['label'], $b['label']));
++    $groupStates = array_slice(array_values($groupStates), 0, 100);
++    if ($hostCards) {
++        $hostIds = array_keys($hostCards);
++        $placeholders = implode(',', array_fill(0, count($hostIds), '?'));
++        foreach (health_rows($db, "SELECT i.entity_id,i.os_name,i.os_version,i.os_build,i.kernel,i.architecture,
++                   i.agent_version,i.config_version,i.fqdn,i.domain_name,i.cpu_model,i.cpu_cores,
++                   i.ram_total_bytes,i.boot_time,i.ips
++              FROM health_host_inventory i WHERE i.entity_id IN ($placeholders)", $hostIds) as $inventory) {
++            $id = health_int($inventory['entity_id']);
++            $ips = health_tags($inventory['ips']);
++            $inventory['ips'] = $ips;
++            if ($ips) $hostCards[$id]['ip'] = $ips[0];
++            $hostCards[$id]['inventory'] = $inventory;
++            $hostCards[$id]['os'] = trim(($inventory['os_name'] ?? '') . ' ' . ($inventory['os_version'] ?? ''));
++            $hostCards[$id]['agent_version'] = $inventory['agent_version'];
++        }
++    }
+ 
+     $exceptions = [];
+     foreach (health_rows($db, "WITH expected_metrics AS (
+@@ -123,39 +220,85 @@
+               FROM health_state_event GROUP BY entity_id,metric_code
+         )
+         SELECT e.entity_id,e.kind,e.name,e.host,e.tags,d.metric_code,d.label,
+-               CASE WHEN NOT e.applicable THEN 'not_applicable'
++               CASE WHEN NOT e.applicable OR s.current_state='not_applicable' THEN 'not_applicable'
+                     WHEN s.entity_id IS NULL OR s.last_sample_at IS NULL
+                       OR s.last_sample_at < now()-make_interval(secs=>d.stale_after_seconds) THEN 'unknown'
+                     ELSE s.current_state END AS state,
+                s.last_value_num,s.last_value_text,s.last_sample_at,d.stale_after_seconds,
++               COALESCE(o.warning_threshold,d.warning_threshold) AS warning_threshold,
++               COALESCE(o.critical_threshold,d.critical_threshold) AS critical_threshold,
++               ev.started_at AS state_since,
+                COALESCE(t.transitions,0) AS transitions,t.recovered_at,
+-               CASE WHEN s.last_sample_at IS NULL THEN true
++               CASE WHEN s.current_state='not_applicable' THEN false
++                    WHEN s.last_sample_at IS NULL THEN true
+                     ELSE s.last_sample_at < now() - make_interval(secs => d.stale_after_seconds) END AS silent
+           FROM health_entity e CROSS JOIN health_metric_def d
+           JOIN expected_metrics em ON em.entity_id=e.entity_id AND em.metric_code=d.metric_code
+           LEFT JOIN health_metric_state s ON s.entity_id=e.entity_id AND s.metric_code=d.metric_code
+           LEFT JOIN transitions t ON t.entity_id=e.entity_id AND t.metric_code=d.metric_code
++          LEFT JOIN LATERAL (
++              SELECT warning_threshold,critical_threshold FROM health_threshold_override o
++               WHERE o.enabled AND o.metric_code=d.metric_code
++                 AND (o.entity_id=e.entity_id OR
++                      (o.entity_id IS NULL AND o.tag_key IS NOT NULL AND e.tags->>o.tag_key=o.tag_value))
++               ORDER BY (o.entity_id IS NOT NULL) DESC,o.override_id DESC LIMIT 1
++          ) o ON true
++          LEFT JOIN LATERAL (
++              SELECT started_at FROM health_state_event
++               WHERE entity_id=e.entity_id AND metric_code=d.metric_code
++                 AND state=COALESCE(s.current_state,'unknown') AND ended_at IS NULL
++               ORDER BY started_at DESC LIMIT 1
++          ) ev ON true
+          WHERE d.enabled AND e.expected AND e.applicable
++           AND s.current_state IS DISTINCT FROM 'not_applicable'
+            AND (s.current_state IN ('degraded','down','unknown') OR s.entity_id IS NULL
+                 OR COALESCE(t.transitions,0) >= 6
+-                OR (s.last_sample_at IS NOT NULL AND s.last_sample_at < now() - make_interval(secs => d.stale_after_seconds))
++                OR (s.current_state <> 'not_applicable' AND s.last_sample_at IS NOT NULL
++                    AND s.last_sample_at < now() - make_interval(secs => d.stale_after_seconds))
+                 OR (t.recovered_at >= now() - interval '24 hours' AND s.current_state='healthy'))
+          ORDER BY CASE COALESCE(s.current_state,'unknown')
+                     WHEN 'down' THEN 0 WHEN 'degraded' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END,
+-                  COALESCE(t.transitions,0) DESC,e.kind,e.name,d.metric_code LIMIT 200") as $r) {
+-        $exceptions[] = ['entity_id' => health_int($r['entity_id']), 'kind' => $r['kind'], 'name' => $r['name'],
++                  COALESCE(t.transitions,0) DESC,e.kind,e.name,d.metric_code LIMIT 1000") as $r) {
++        $exception = ['entity_id' => health_int($r['entity_id']), 'kind' => $r['kind'], 'name' => $r['name'],
+             'host' => $r['host'], 'tags' => health_tags($r['tags']), 'metric' => $r['metric_code'], 'label' => $r['label'],
+             'state' => $r['state'], 'value' => $r['last_value_num'] ?? $r['last_value_text'],
++            'threshold' => $r['critical_threshold'] ?? $r['warning_threshold'],
++            'reason' => $r['silent'] ? 'No recent sample' : ($r['label'] . ' is ' . $r['state']),
++            'since' => $r['state_since'] ?? $r['last_sample_at'],
+             'last_sample_at' => $r['last_sample_at'], 'transitions' => health_int($r['transitions']),
+-            'silent' => health_bool($r['silent']), 'recovered_at' => $r['recovered_at']];
++            'silent' => health_bool($r['silent']), 'recovered_at' => $r['recovered_at'],
++            'changed_24h' => $r['state_since'] !== null && strtotime($r['state_since']) >= time() - 86400,
++            'trend' => health_int($r['transitions']) >= 6 ? 'Flapping' : null];
++        $exceptions[] = $exception;
++        $hostName = $r['kind'] === 'host' ? $r['name'] : $r['host'];
++        $hostId = $hostKeys[$hostName] ?? null;
++        if ($hostId !== null) {
++            $exception['entity_name'] = $r['name'];
++            $hostCards[$hostId]['exceptions'][] = $exception;
++            if (isset($hostCards[$hostId]['counts'][$r['state']]))
++                $hostCards[$hostId]['counts'][$r['state']]++;
++            $rank = ['healthy' => 0, 'unknown' => 1, 'degraded' => 2, 'down' => 3];
++            if (($rank[$r['state']] ?? 0) > ($rank[$hostCards[$hostId]['state']] ?? 0))
++                $hostCards[$hostId]['state'] = $r['state'];
++        } else {
++            $shared[$r['kind']][] = $exception;
++        }
+     }
+ 
+     $availabilitySql = "WITH expected_metrics AS (
+-            SELECT b.entity_id,b.metric_code FROM health_metric_binding b WHERE b.expected
++            SELECT b.entity_id,b.metric_code FROM health_metric_binding b
++             WHERE b.expected AND NOT EXISTS (
++                 SELECT 1 FROM health_metric_state s
++                  WHERE s.entity_id=b.entity_id AND s.metric_code=b.metric_code
++                    AND s.current_state='not_applicable')
+             UNION
+             SELECT e.entity_id,t.metric_code FROM health_entity e
+               JOIN health_metric_template t ON t.enabled
+              WHERE e.expected AND e.applicable
++               AND NOT EXISTS (
++                   SELECT 1 FROM health_metric_state s
++                    WHERE s.entity_id=e.entity_id AND s.metric_code=t.metric_code
++                      AND s.current_state='not_applicable')
+                AND e.kind LIKE replace(t.kind_pattern,'*','%')
+                AND e.name LIKE replace(t.name_pattern,'*','%')
+                AND (t.tag_key IS NULL OR e.tags->>t.tag_key=t.tag_value)
+@@ -223,6 +366,67 @@
+             'degraded_samples' => health_int($r['degraded_n']), 'down_samples' => health_int($r['down_n']),
+             'unknown_samples' => health_int($r['unknown_n'])];
+     }
++    $totalAvailable = 0;
++    $totalMeasured = 0;
++    foreach ($availability as $item) {
++        $totalAvailable += $item['healthy_samples'];
++        $totalMeasured += $item['healthy_samples'] + $item['degraded_samples'] + $item['down_samples'];
++    }
++    $summary['availability_pct'] = $totalMeasured > 0 ? round(100 * $totalAvailable / $totalMeasured, 2) : null;
++    $coverageRows = health_rows($db, "WITH expected_metrics AS (
++            SELECT b.entity_id,b.metric_code FROM health_metric_binding b
++             WHERE b.expected AND NOT EXISTS (
++                 SELECT 1 FROM health_metric_state s
++                  WHERE s.entity_id=b.entity_id AND s.metric_code=b.metric_code
++                    AND s.current_state='not_applicable')
++            UNION
++            SELECT e.entity_id,t.metric_code FROM health_entity e JOIN health_metric_template t ON t.enabled
++             WHERE e.expected AND e.applicable AND e.kind LIKE replace(t.kind_pattern,'*','%')
++               AND e.name LIKE replace(t.name_pattern,'*','%')
++               AND NOT EXISTS (
++                   SELECT 1 FROM health_metric_state s
++                    WHERE s.entity_id=e.entity_id AND s.metric_code=t.metric_code
++                      AND s.current_state='not_applicable')
++               AND (t.tag_key IS NULL OR e.tags->>t.tag_key=t.tag_value)
++        )
++        SELECT COALESCE(sum(LEAST((h.healthy_n+h.degraded_n+h.down_n)*d.sample_interval_seconds,3600)),0) AS measured,
++               COALESCE(count(DISTINCT (e.entity_id,d.metric_code)),0) AS metrics
++          FROM health_entity e JOIN expected_metrics em USING(entity_id)
++          JOIN health_metric_def d ON d.metric_code=em.metric_code AND d.availability_metric AND d.enabled
++          LEFT JOIN health_hourly h ON h.entity_id=e.entity_id AND h.metric_code=d.metric_code
++               AND h.hour >= date_trunc('hour',$F) AND h.hour < $T
++               AND NOT EXISTS (SELECT 1 FROM health_maintenance m
++                    WHERE m.starts_at < h.hour+interval '1 hour' AND m.ends_at > h.hour
++                      AND (m.entity_id=e.entity_id OR (m.entity_id IS NULL AND e.tags->>m.tag_key=m.tag_value)))
++         WHERE e.expected AND e.applicable");
++    $measuredSeconds = (float)($coverageRows[0]['measured'] ?? 0);
++    $expectedSeconds = max(0, $periodSeconds * health_int($coverageRows[0]['metrics'] ?? 0));
++    $summary['measured_pct'] = $expectedSeconds > 0
++        ? round(100 * min($measuredSeconds, $expectedSeconds) / $expectedSeconds, 2) : null;
++    foreach (health_rows($db, "SELECT e.entity_id,
++                   CASE WHEN sum(h.healthy_n+h.degraded_n+h.down_n)>0
++                        THEN round(100.0*sum(h.healthy_n) / sum(h.healthy_n+h.degraded_n+h.down_n),2) END AS uptime_pct,
++                   CASE WHEN $periodSeconds > 0
++                        THEN round(100.0*LEAST(sum(LEAST((h.healthy_n+h.degraded_n+h.down_n)
++                                                          *d.sample_interval_seconds,3600)),
++                                               $periodSeconds)/$periodSeconds,2) END AS measured_pct
++              FROM health_entity e
++              JOIN health_metric_binding b ON b.entity_id=e.entity_id AND b.expected
++              JOIN health_metric_def d ON d.metric_code=b.metric_code AND d.availability_metric
++              LEFT JOIN health_hourly h ON h.entity_id=e.entity_id AND h.metric_code=d.metric_code
++                   AND h.hour >= date_trunc('hour',$F) AND h.hour < $T
++                   AND NOT EXISTS (SELECT 1 FROM health_maintenance m
++                       WHERE m.starts_at < h.hour+interval '1 hour' AND m.ends_at > h.hour
++                         AND (m.entity_id=e.entity_id OR
++                              (m.entity_id IS NULL AND e.tags->>m.tag_key=m.tag_value)))
++             WHERE e.kind='host' AND e.expected AND e.applicable
++             GROUP BY e.entity_id") as $hostAvailability) {
++        $hostId = health_int($hostAvailability['entity_id']);
++        if (isset($hostCards[$hostId])) {
++            $hostCards[$hostId]['uptime_pct'] = health_num($hostAvailability['uptime_pct']);
++            $hostCards[$hostId]['measured_pct'] = health_num($hostAvailability['measured_pct']);
++        }
++    }
+ 
+     $capacity = [];
+     foreach (health_rows($db, "WITH effective AS (
+@@ -333,7 +537,7 @@
+ 
+     $delivery = [];
+     foreach (health_rows($db, "SELECT channel,count(*) AS total,
+-                   count(*) FILTER (WHERE status='sent') AS sent,
++                   count(*) FILTER (WHERE status IN ('sent','read')) AS sent,
+                    count(*) FILTER (WHERE status='failed') AS failed,
+                    count(*) FILTER (WHERE read_at IS NOT NULL) AS read_n,
+                    count(*) FILTER (WHERE status='queued') AS queued,
+@@ -364,6 +568,38 @@
+         $pipeline[] = ['metric' => $r['metric_code'], 'label' => $r['label'], 'unit' => $r['unit'],
+             'state' => $r['state'], 'value' => $r['last_value_num'] ?? $r['last_value_text'],
+             'last_sample_at' => $r['last_sample_at']];
++    }
++
++    $sharedCards = [];
++    foreach ($shared as $kind => $items) {
++        $sharedCards[] = ['kind' => $kind, 'exceptions' => $items];
++    }
++    $stateRank = ['down' => 0, 'degraded' => 1, 'unknown' => 2, 'healthy' => 3];
++    usort($hostCards, static function ($a, $b) use ($stateRank) {
++        return ($stateRank[$a['state']] ?? 2) <=> ($stateRank[$b['state']] ?? 2)
++            ?: count($b['exceptions']) <=> count($a['exceptions'])
++            ?: strcmp($a['name'], $b['name']);
++    });
++    $currentPeriodIncidents = health_rows($db, "SELECT
++            count(*) FILTER (WHERE started_at >= $F AND started_at < $T) AS current_count,
++            count(*) FILTER (WHERE started_at >= $F-make_interval(secs=>$periodSeconds) AND started_at < $F) AS previous_count
++          FROM health_state_event WHERE state IN ('down','degraded') AND started_at < $T");
++    $currentPeriodIncidents = $currentPeriodIncidents[0] ?? ['current_count' => 0, 'previous_count' => 0];
++    $currentN = health_int($currentPeriodIncidents['current_count']);
++    $previousN = health_int($currentPeriodIncidents['previous_count']);
++    $previousPeriod = [
++        'current_incidents' => $currentN,
++        'previous_incidents' => $previousN,
++        'delta' => $currentN - $previousN,
++        'summary' => sprintf('%d incidents (%s%d) vs previous period', $currentN,
++            $currentN - $previousN >= 0 ? '+' : '', $currentN - $previousN),
++    ];
++    $topIssues = [];
++    foreach (array_slice($exceptions, 0, 5) as $issue) {
++        $topIssues[] = [
++            'host_name' => $issue['host'] ?: 'Shared / platform',
++            'reason' => $issue['reason'], 'state' => $issue['state'],
++        ];
+     }
+ 
+     $drilldown = null;
+@@ -386,7 +622,19 @@
+             $entity['tags'] = health_tags($entity['tags']);
+             $entity['expected'] = health_bool($entity['expected']);
+             $entity['applicable'] = health_bool($entity['applicable']);
+-            $drilldown = ['entity' => $entity, 'timeline' => $timeline, 'metrics' => $history];
++            $hostInventory = null;
++            if ($entity['kind'] === 'host') {
++                $inventoryStmt = $db->prepare("SELECT * FROM health_host_inventory WHERE entity_id=?");
++                $inventoryStmt->execute([$entityId]);
++                $hostInventory = $inventoryStmt->fetch(PDO::FETCH_ASSOC) ?: null;
++                if ($hostInventory) {
++                    foreach (['ips','macs','filesystems','sensitive_inventory'] as $jsonField) {
++                        $hostInventory[$jsonField] = health_tags($hostInventory[$jsonField]);
++                    }
++                }
++            }
++            $drilldown = ['entity' => $entity, 'timeline' => $timeline, 'metrics' => $history,
++                'host_inventory' => $hostInventory];
+         } else {
+             http_response_code(404);
+             echo json_encode(['ok' => false, 'error' => 'Health entity not found']);
+@@ -400,6 +648,10 @@
+         'capacity' => $capacity, 'anomalies' => $anomalies, 'blind_spots' => $blindSpots,
+         'inventory_changes' => $inventoryChanges, 'delivery' => $delivery,
+         'pipeline' => $pipeline, 'drilldown' => $drilldown,
++        'state_entities' => $stateEntities, 'group_states' => $groupStates,
++        'host_cards' => $hostCards, 'shared_cards' => $sharedCards,
++        'top_issues' => $topIssues, 'attention_count' => $counts['degraded'] + $counts['down'] + $counts['unknown'],
++        'previous_period' => $previousPeriod,
+         'definitions' => ['breach_samples' => 3, 'recovery_samples' => 5,
+             'availability' => 'healthy / (healthy + degraded + down), excluding maintenance; measured coverage shown separately',
+             'capacity_estimate_minimum_hours' => 336, 'anomaly_baseline_hours' => 168,
+--- a/chronicler/public/health.html
++++ b/chronicler/public/health.html
+@@ -2,104 +2,129 @@
+ <html lang="en">
+ <head>
+   <meta charset="utf-8">
+-  <title>Chronicler • Operational Health</title>
+   <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>OpenSIEM | Operational Health</title>
+   <link rel="stylesheet" href="/dashboard.css">
++  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+   <style>
+-    :root { --bg:#0f1521; --line:#1c2434; --ink:#d6e3f3; --muted:#8a94a6; --head:#c8dff5; --good:#7ecb7e; --warn:#ffd66e; --bad:#ff7b7b; --info:#6ea8fe; }
+-    .toolbar { display:flex; gap:9px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); align-items:center; flex-wrap:wrap; }
+-    .toolbar select,.toolbar input,.toolbar button { padding:7px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); font-size:13px; }
+-    .toolbar button { cursor:pointer; background:#1c2434; border-color:#2a3550; }
+-    .toolbar button.primary { background:#1a3a5c; border-color:#2a5a8c; }
+-    .toolbar .sp { flex:1; }
+-    #customRange { display:none; align-items:center; gap:5px; }
+-    .page { max-width:1300px; margin:16px auto 40px; padding:0 14px; color:var(--ink); }
+-    .head { border-bottom:2px solid #2a5a8c; padding-bottom:10px; margin-bottom:14px; }
+-    .head h1 { margin:2px 0 4px; font-size:26px; color:var(--head); }
+-    .meta,.note { color:var(--muted); font-size:12px; line-height:1.55; }
+-    .page h2 { font-size:15px; color:var(--head); margin:22px 0 8px; text-transform:uppercase; letter-spacing:.05em; }
+-    .cards { display:grid; grid-template-columns:repeat(6,1fr); gap:9px; }
+-    .card { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:9px 11px; }
+-    .card label { display:block; font-size:10px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
+-    .card strong { display:block; font-size:23px; color:var(--head); margin-top:3px; }
+-    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+-    .chart { height:260px; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; }
+-    table.rp { width:100%; border-collapse:collapse; background:var(--bg); border:1px solid var(--line); }
+-    table.rp th,table.rp td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:left; font-size:13px; vertical-align:top; }
+-    table.rp th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; white-space:nowrap; }
+-    table.rp .n { text-align:right; font-variant-numeric:tabular-nums; }
+-    table.rp a { color:var(--info); text-decoration:none; } table.rp a:hover { text-decoration:underline; }
+-    .empty { color:var(--muted); font-style:italic; padding:10px; }
+-    .banner { margin:8px 0; padding:9px 12px; border-radius:6px; font-size:13px; background:#2a0808; border:1px solid #8b1a1a; color:#ff9a9a; }
+-    .status { display:inline-block; padding:2px 7px; border-radius:10px; background:#1c2434; font-size:11px; }
+-    .status.healthy { color:var(--good); } .status.degraded { color:var(--warn); }
+-    .status.down { color:var(--bad); } .status.unknown { color:var(--muted); }
+-    .method { color:var(--muted); font-size:12px; line-height:1.6; border-top:1px solid var(--line); margin-top:26px; padding-top:10px; }
+-    #customRange input { width:140px; }
+-    @media(max-width:1000px) { .cards { grid-template-columns:repeat(3,1fr); } .grid2 { grid-template-columns:1fr; } }
+-    @media(max-width:600px) { .cards { grid-template-columns:repeat(2,1fr); } }
++    :root { --surface:#0f1521; --line:#283248; --ink:#e0e8f3; --muted:#a8b4c6; --good:#91d59b; --warn:#ffd078; --bad:#ff9292; --unknown:#c0c8d4; --blue:#84baff; }
++    .toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:9px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); }
++    .toolbar select,.toolbar input,.toolbar button { background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px 10px; }
++    .toolbar button { cursor:pointer; }
++    .toolbar .spacer { flex:1; }
++    .page { max-width:1440px; margin:18px auto 44px; padding:0 16px; }
++    .head { margin-bottom:18px; border-bottom:2px solid #2a5a8c; padding-bottom:12px; }
++    .head h1 { margin:3px 0 6px; }
++    .muted,.note { color:var(--muted); font-size:12px; line-height:1.55; }
++    .verdict { color:var(--ink); font-size:20px; font-weight:700; margin:12px 0; }
++    h2 { font-size:15px; text-transform:uppercase; letter-spacing:.05em; margin:22px 0 9px; }
++    h3 { font-size:14px; margin:5px 0; }
++    .tiles { display:grid; grid-template-columns:repeat(5,minmax(120px,1fr)); gap:10px; }
++    .tile { text-align:left; color:var(--ink); background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:12px; cursor:pointer; }
++    .tile strong { display:block; font-size:24px; }
++    .tile small { display:block; margin-top:4px; color:var(--muted); }
++    .tile.healthy strong { color:var(--good); } .tile.degraded strong { color:var(--warn); }
++    .tile.down strong { color:var(--bad); } .tile.unknown strong,.tile.not_applicable strong { color:var(--unknown); }
++    .facts,.two { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
++    .facts { grid-template-columns:repeat(5,minmax(0,1fr)); }
++    .fact,.panel,.host-card { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
++    .fact strong { display:block; font-size:18px; margin-top:4px; }
++    .group-bars { display:grid; gap:7px; margin-top:10px; }
++    .group-row { display:grid; grid-template-columns:minmax(110px,220px) 1fr minmax(100px,160px); gap:8px; align-items:center; font-size:12px; }
++    .stack { display:flex; height:18px; overflow:hidden; border-radius:4px; background:#263144; }
++    .stack button { min-width:2px; padding:0; border:0; cursor:pointer; }
++    .stack .healthy { background:#327744; } .stack .degraded { background:#a87919; }
++    .stack .down { background:#a53232; } .stack .unknown { background:#667386; }
++    .filterbar { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
++    .filterbar input,.filterbar select { min-width:130px; background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px; }
++    .host-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr)); gap:10px; }
++    .host-card[open] { border-color:#476080; }
++    .host-card summary { cursor:pointer; list-style:none; }
++    .host-card summary::-webkit-details-marker { display:none; }
++    .host-summary { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 12px; align-items:center; }
++    .host-tags { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
++    .badge { display:inline-block; border:1px solid var(--line); border-radius:12px; padding:2px 8px; font-size:11px; }
++    .badge.down { color:var(--bad); } .badge.degraded { color:var(--warn); }
++    .badge.unknown { color:var(--unknown); } .badge.healthy { color:var(--good); }
++    .table-wrap { max-width:100%; overflow-x:auto; }
++    table { width:100%; border-collapse:collapse; }
++    th,td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:left; vertical-align:top; font-size:12px; overflow-wrap:anywhere; }
++    th { color:var(--muted); font-size:10px; text-transform:uppercase; }
++    td a, a { color:var(--blue); }
++    .row-detail { margin-top:5px; }
++    .row-detail summary { color:var(--blue); cursor:pointer; }
++    .row-detail pre { max-width:100%; overflow-wrap:anywhere; white-space:pre-wrap; font-size:11px; }
++    .empty { color:var(--muted); font-style:italic; padding:10px 2px; }
++    .show-more { margin-top:8px; }
++    .show-more button { padding:5px 9px; border:1px solid var(--line); border-radius:5px; background:#192336; color:var(--ink); cursor:pointer; }
++    dialog { width:min(900px,95vw); max-height:85vh; overflow:auto; background:#101725; color:var(--ink); border:1px solid var(--line); border-radius:9px; }
++    dialog::backdrop { background:#000b; }
++    .close-row { display:flex; justify-content:space-between; align-items:center; position:sticky; top:-1px; background:#101725; padding:5px 0; }
++    @media(max-width:850px) { .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); } .facts,.two { grid-template-columns:1fr 1fr; } }
++    @media(max-width:520px) { .facts,.two { grid-template-columns:1fr; } .group-row { grid-template-columns:1fr; gap:3px; } }
+     @media print {
+-      :root { --bg:#fff; --line:#d5dbe6; --ink:#1b2433; --muted:#5a6678; --head:#0f2a4a; }
+-      body { background:#fff!important; color:#1b2433!important; } .top-nav,.toolbar { display:none!important; }
+-      .page { max-width:none; margin:0; padding:0; } .card,table.rp,.chart { background:#fff!important; }
+-      section,table.rp tr { break-inside:avoid; } @page { margin:14mm; }
++      body { background:#fff!important; color:#111!important; }
++      .top-nav,.toolbar,.filterbar,.show-more,dialog { display:none!important; }
++      .page { max-width:none; margin:0; padding:0; }
++      .fact,.panel,.host-card { color:#111!important; background:#fff!important; border-color:#aaa!important; break-inside:avoid; }
++      .host-card:not([open]) > :not(summary) { display:none!important; }
++      .host-card summary { color:#111!important; }
++      .muted,.note,.host-tags { color:#444!important; }
++      th,td { color:#111!important; border-color:#bbb!important; }
+     }
+   </style>
+-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+ </head>
+ <body>
+   <nav class="top-nav">
+     <a href="/">Dashboard</a><a href="/alerts.html">Alerts</a><a href="/logs.html">Logs</a>
+     <a class="active" href="/reports.html">Reports</a><a href="/archive.html">Archive</a>
+   </nav>
+-  <section class="toolbar">
+-    <label>Period
+-      <select id="rangeSel">
+-        <option value="7d">Last 7 days</option><option value="30d" selected>Last 30 days</option>
+-        <option value="90d">Last 90 days</option><option value="180d">Last 180 days</option>
+-        <option value="365d">Last 365 days</option><option value="this_month">This month so far</option>
+-        <option value="last_month">Last month</option><option value="custom">Custom…</option>
+-      </select>
+-    </label>
+-    <span id="customRange"><input type="date" id="fromD"> to <input type="date" id="toD"></span>
+-    <button id="goBtn" class="primary">Update</button>
+-    <label>Entity drill-down <select id="entitySel"><option value="">Select an entity…</option></select></label>
+-    <span class="sp"></span><button id="printBtn">Print / save PDF</button>
+-  </section>
++  <div class="toolbar">
++    <label>Period <select id="rangeSel"><option value="7d">7 days</option><option value="30d" selected>30 days</option><option value="90d">90 days</option><option value="180d">180 days</option><option value="365d">365 days</option><option value="this_month">This month</option><option value="last_month">Last month</option></select></label>
++    <button id="refreshBtn">Refresh</button><button id="printBtn">Print</button>
++    <span class="spacer"></span><span id="generated" class="muted"></span>
++  </div>
+   <main class="page">
+-    <div id="banner"></div>
+-    <header class="head"><div class="meta">Platform operations</div><h1>Operational Health Report</h1>
+-      <div id="period">Loading…</div><div class="meta" id="generated"></div></header>
+-    <section><h2>Status summary</h2><div class="cards" id="summary"></div>
+-      <div class="grid2"><div class="chart"><canvas id="statusChart"></canvas></div><div id="healthyGroups" class="note"></div></div>
++    <header class="head"><div class="muted">Platform operations · <span id="periodLabel"></span></div><h1>Operational Health</h1>
++      <div id="verdict" class="verdict" aria-live="polite">Loading health summary…</div>
++      <div id="topIssues" class="note"></div>
++    </header>
++    <section aria-labelledby="summaryTitle"><h2 id="summaryTitle">At a glance</h2>
++      <div id="stateTiles" class="tiles"></div>
++      <div class="facts" id="summaryFacts"></div>
++      <div class="panel" style="margin-top:12px"><h3>Health by group</h3><div class="note">Select a segment to list entities in that state. Unknown means no recent data; not applicable means the metric or entity does not exist on this system. Neither is healthy.</div><div id="groupBars" class="group-bars"></div></div>
+     </section>
+-    <section class="grid2">
+-      <div><h2>Exceptions now</h2><div class="note">Healthy entities collapse into group counts. Exceptions include unhealthy, flapping, silent, or recently recovered metrics.</div><div id="exceptions"></div></div>
+-      <div><h2>Availability by group</h2><div class="note">Uptime is healthy / measured healthy, degraded and down intervals. Measurement coverage is shown separately; maintenance is excluded.</div><div id="availability"></div></div>
++    <section aria-labelledby="exceptionsTitle"><h2 id="exceptionsTitle">Exceptions by host</h2>
++      <div class="filterbar">
++        <label>State <select id="stateFilter"><option value="">All exceptions</option><option>down</option><option>degraded</option><option>unknown</option></select></label>
++        <label>Host <select id="hostFilter"><option value="">All hosts</option></select></label>
++        <label>Kind <select id="kindFilter"><option value="">All kinds</option></select></label>
++        <label>Tag <input id="tagFilter" type="search" placeholder="role/env/owner=value"></label>
++        <label>Search <input id="textFilter" type="search" placeholder="Host, metric, reason"></label>
++        <label><input id="changedFilter" type="checkbox"> Changed in 24 h</label>
++      </div>
++      <div id="healthyHosts" class="note"></div><div id="hostCards" class="host-grid"></div>
++      <div id="sharedCards" class="host-grid" style="margin-top:10px"></div>
+     </section>
+-    <section class="grid2">
+-      <div><h2>Capacity and trend</h2><div class="note">Time to limit is an estimate based on a 14-day hourly trend; only populated with sufficient history.</div><div id="capacity"></div></div>
+-      <div><h2>Seven-day anomalies</h2><div class="note">Reported when an hourly value is at least three standard deviations from the preceding 168-hour baseline.</div><div id="anomalies"></div></div>
++    <section class="two">
++      <div class="panel"><h2>Availability</h2><div id="availability"></div></div>
++      <div class="panel"><h2>Capacity and trend</h2><div id="capacity"></div></div>
+     </section>
+-    <section class="grid2">
+-      <div><h2>Blind spots</h2><div id="blindEntities"></div><h2>Silent log sources</h2><div id="blindLogs"></div></div>
+-      <div><h2>Pipeline health</h2><div class="note">Pipeline measurements are ordinary health metrics. Missing readings remain unknown, not healthy.</div><div id="pipeline"></div></div>
++    <section class="two">
++      <div class="panel"><h2>Blind spots</h2><div id="blindSpots"></div></div>
++      <div class="panel"><h2>Anomalies</h2><div id="anomalies"></div></div>
+     </section>
+-    <section class="grid2">
+-      <div><h2>Inventory changes</h2><div id="inventory"></div></div>
+-      <div><h2>Notification delivery effectiveness</h2><div id="delivery"></div></div>
++    <section class="two">
++      <div class="panel"><h2>Inventory changes</h2><div id="inventory"></div></div>
++      <div class="panel"><h2>Delivery effectiveness</h2><div id="delivery"></div></div>
+     </section>
+-    <section id="drillSection" style="display:none">
+-      <h2>Entity drill-down</h2><div id="entityMeta" class="note"></div>
+-      <div class="chart"><canvas id="entityChart"></canvas></div>
+-      <h2>State timeline</h2><div id="timeline"></div><h2>Metric history</h2><div id="metricHistory"></div>
++    <section class="panel"><h2>Pipeline health</h2><div id="pipeline"></div></section>
++    <section id="hostDetail" class="panel" hidden><h2>Host detail</h2><div id="hostDetailBody"></div>
++      <div class="chart"><canvas id="hostChart" aria-label="CPU, memory, and disk history"></canvas></div>
+     </section>
+-    <section class="method">
+-      <b>State definitions.</b> Healthy means within warning limits; degraded means a warning threshold is breached; down means a critical threshold is breached.
+-      An unhealthy transition takes three consecutive samples; recovery takes five consecutive better samples. Missing or stale data is unknown; unknown never counts as healthy.
+-      Not applicable is explicit inventory metadata, not an inference from missing data. Availability excludes maintenance and reports its measured share; no measured data means “not evaluated.”
+-      Capacity extrapolation is an estimate only and requires at least 336 hourly points. Anomalies compare with each metric's own preceding seven days.
+-      This is a review report, not a safety net: evaluator breaches also raise OpenSIEM alerts.
++    <dialog id="stateDialog"><div class="close-row"><h2 id="stateDialogTitle">Entities</h2><button id="closeDialog">Close</button></div><div id="stateDialogBody"></div></dialog>
++    <section class="note" style="margin-top:22px">
++      <b>Definitions:</b> 3 consecutive breach samples change state; 5 better samples recover it. Missing/stale data is unknown; not applicable is explicit. Availability shows measured coverage and excludes maintenance. Health score is the transparent fraction of expected entities healthy; unknown entities never add to its numerator.
+     </section>
+   </main>
+   <script src="/health.js"></script>
+--- a/chronicler/public/health.js
++++ b/chronicler/public/health.js
+@@ -1,22 +1,29 @@
+-/*
+- OpenSIEM - Security Information & Event Management
+- Copyright (c) 2024-present
+- Licensed under GNU GPL v3.0
+-*/
+ (() => {
+   const $ = id => document.getElementById(id);
+-  let chart = null;
+-  const el = (tag, cls, value) => {
+-    const node = document.createElement(tag);
+-    if (cls) node.className = cls;
+-    if (value != null) node.textContent = String(value);
+-    return node;
++  const states = ['healthy', 'degraded', 'down', 'unknown', 'not_applicable'];
++  const labels = {
++    healthy: 'Healthy',
++    degraded: 'Degraded',
++    down: 'Down',
++    unknown: 'Unknown · no recent data',
++    not_applicable: 'Not applicable · does not exist here',
+   };
+-  const clear = node => { while (node.firstChild) node.removeChild(node.firstChild); return node; };
+-  const fmt = n => n == null ? '—' : Number(n).toLocaleString('en-US', { maximumFractionDigits: 1 });
+-  const pct = n => n == null ? 'Not evaluated' : `${Number(n).toFixed(1)}%`;
+-  const stamp = s => s ? String(s).replace('T', ' ').slice(0, 16) : '—';
+-  const periodDate = s => s ? String(s).slice(0, 10) : '—';
++  let report = null;
++  let hostChart = null;
++
++  const node = (tag, text, className) => {
++    const item = document.createElement(tag);
++    if (text !== null && text !== undefined) item.textContent = String(text);
++    if (className) item.className = className;
++    return item;
++  };
++  const clear = element => {
++    while (element.firstChild) element.removeChild(element.firstChild);
++    return element;
++  };
++  const fmt = value => value == null ? '—' : Number(value).toLocaleString(undefined, { maximumFractionDigits: 1 });
++  const pct = value => value == null ? 'Not evaluated' : `${fmt(value)}%`;
++  const stamp = value => value ? String(value).replace('T', ' ').slice(0, 16) : '—';
+   const duration = seconds => {
+     if (seconds == null || !Number.isFinite(Number(seconds))) return '—';
+     const n = Math.max(0, Number(seconds));
+@@ -24,230 +31,399 @@
+     if (n < 86400) return `${(n / 3600).toFixed(1)} h`;
+     return `${(n / 86400).toFixed(1)} d`;
+   };
+-  const safeJson = value => value == null ? '—' : JSON.stringify(value);
+-  const status = value => el('span', `status ${String(value || 'unknown')}`, value || 'unknown');
+-  const link = (href, text) => {
+-    const a = el('a', null, text); a.href = href; return a;
+-  };
+-
+-  function table(host, columns, rows, empty) {
+-    clear(host);
+-    if (!rows.length) { host.appendChild(el('div', 'empty', empty || 'No data for this period.')); return; }
+-    const t = el('table', 'rp'), head = el('tr');
+-    columns.forEach(c => head.appendChild(el('th', c.n ? 'n' : '', c.h)));
+-    t.appendChild(el('thead')).appendChild(head);
+-    const body = el('tbody');
+-    rows.forEach(row => {
+-      const tr = el('tr');
+-      columns.forEach(c => {
+-        const td = el('td', c.n ? 'n' : '');
+-        const value = c.v(row);
+-        if (value instanceof Node) td.appendChild(value);
+-        else td.textContent = value == null ? '—' : String(value);
+-        tr.appendChild(td);
+-      });
+-      body.appendChild(tr);
+-    });
+-    t.appendChild(body); host.appendChild(t);
+-  }
+-
+-  function periodQuery() {
+-    const range = $('rangeSel').value;
+-    const params = new URLSearchParams({ range });
+-    if (range === 'custom') {
+-      params.set('from', $('fromD').value);
+-      params.set('to', $('toD').value);
+-    }
+-    if ($('entitySel').value) params.set('entity_id', $('entitySel').value);
+-    return params.toString();
+-  }
+-
+-  function updateCustom() {
+-    $('customRange').style.display = $('rangeSel').value === 'custom' ? 'inline-flex' : 'none';
+-  }
+-
+-  function renderSummary(d) {
+-    const s = d.summary, cards = clear($('summary'));
++  function showState(state, title = labels[state] || state, entities = null) {
++    const items = entities || report.state_entities?.[state] || [];
++    $('stateDialogTitle').textContent = `${title} · ${fmt(report.summary[state])} entities`;
++    const body = clear($('stateDialogBody'));
++    if (!items.length) {
++      body.appendChild(node('p', 'No entity details are available for this state.', 'empty'));
++    } else {
++      renderCompactTable(body, [
++        ['Host', item => item.host_name || item.host || 'Shared / platform'],
++        ['Entity', item => item.name || item.entity || '—'],
++        ['Reason', item => item.reason || item.label || item.metric || labels[state]],
++        ['Since', item => stamp(item.since || item.state_since || item.last_sample_at)],
++      ], items, 'No matching entities.');
++    }
++    $('stateDialog').showModal();
++  }
++
++  function renderCompactTable(container, columns, rows, empty) {
++    clear(container);
++    if (!rows || !rows.length) {
++      container.appendChild(node('div', empty || 'No data for this period.', 'empty'));
++      return;
++    }
++    const wrap = node('div', null, 'table-wrap');
++    const table = document.createElement('table');
++    const head = document.createElement('tr');
++    columns.forEach(([label]) => head.appendChild(node('th', label)));
++    table.appendChild(document.createElement('thead')).appendChild(head);
++    const body = document.createElement('tbody');
++    const limit = 10;
++    let expanded = false;
++    const renderRows = () => {
++      clear(body);
++      rows.slice(0, expanded ? rows.length : limit).forEach(item => {
++        const tr = document.createElement('tr');
++        columns.forEach(([, value], index) => {
++          const cell = document.createElement('td');
++          const valueNode = value(item);
++          cell.textContent = valueNode == null ? '—' : String(valueNode);
++          if (index === columns.length - 1) {
++            const details = document.createElement('details');
++            details.className = 'row-detail';
++            details.appendChild(node('summary', 'Details'));
++            details.appendChild(node('pre', JSON.stringify(item, null, 2)));
++            cell.appendChild(details);
++          }
++          tr.appendChild(cell);
++        });
++        body.appendChild(tr);
++      });
++    };
++    renderRows();
++    table.appendChild(body);
++    wrap.appendChild(table);
++    container.appendChild(wrap);
++    if (rows.length > limit) {
++      const more = node('div', null, 'show-more');
++      const button = node('button', `Show ${rows.length - limit} more`);
++      button.type = 'button';
++      button.addEventListener('click', () => {
++        expanded = !expanded;
++        renderRows();
++        button.textContent = expanded ? 'Show fewer' : `Show ${rows.length - limit} more`;
++      });
++      more.appendChild(button);
++      container.appendChild(more);
++    }
++  }
++
++  function renderSummary(data) {
++    const s = data.summary;
++    const issueHosts = (data.host_cards || []).filter(host => host.state !== 'healthy').length;
++    $('verdict').textContent = s.evaluated
++      ? `${fmt(data.attention_count ?? (s.degraded + s.down + s.unknown))} entities need attention on ${fmt(issueHosts)} hosts`
++      : 'Not evaluated: no health samples were rolled up in this period.';
++    $('topIssues').textContent = (data.top_issues || []).slice(0, 5)
++      .map(issue => `${issue.host_name || issue.host || 'Shared'}: ${issue.reason || issue.label || issue.state}`)
++      .join(' · ') || (s.evaluated
++        ? 'No current exceptions in the selected report.'
++        : 'An empty roll-up is not evidence that the fleet is healthy.');
++
++    const tileHost = clear($('stateTiles'));
++    states.forEach(state => {
++      const count = Number(s[state] || 0);
++      const denominator = state === 'not_applicable' ? Number(s.total_entities || s.expected) : Number(s.expected);
++      const percent = denominator ? (100 * count / denominator).toFixed(1) : null;
++      const button = node('button', null, `tile ${state}`);
++      button.type = 'button';
++      button.title = state === 'unknown'
++        ? 'Unknown means this expected entity has no recent data; it is not healthy.'
++        : state === 'not_applicable'
++          ? 'Not applicable means this entity or metric does not exist on this system.'
++          : labels[state];
++      button.setAttribute('aria-label', `${labels[state]} ${count}${percent == null ? '' : `, ${percent}%`}. Show entities.`);
++      button.appendChild(node('strong', `${fmt(count)}${percent == null ? '' : ` (${percent}%)`}`));
++      button.appendChild(node('span', labels[state]));
++      button.addEventListener('click', () => showState(state));
++      tileHost.appendChild(button);
++    });
++
++    const facts = clear($('summaryFacts'));
+     [
+-      ['Expected', s.expected], ['Monitored in period', `${s.monitored} / ${s.expected}`],
+-      ['Healthy', `${s.healthy} · ${pct(s.healthy_pct)}`], ['Degraded / down', `${s.degraded} / ${s.down}`],
+-      ['Unknown', `${s.unknown} · ${pct(s.unknown_pct)}`], ['Open incidents', s.open_incidents],
++      ['Reporting', `${fmt(s.monitored)} / ${fmt(s.expected)}`],
++      ['Availability', `${pct(s.availability_pct)} · ${pct(s.measured_pct)} measured`],
++      ['Fleet health score', `${pct(s.healthy_pct)} · healthy / expected entities`],
++      ['Open incidents', fmt(s.open_incidents)],
++      ['Previous period', data.previous_period?.summary || 'Comparison unavailable'],
+     ].forEach(([label, value]) => {
+-      const c = el('div', 'card'); c.appendChild(el('label', null, label)); c.appendChild(el('strong', null, value)); cards.appendChild(c);
+-    });
+-    const groups = s.healthy_by_group.map(g => `${g.healthy} of ${g.total} healthy · ${g.group}`);
+-    $('healthyGroups').textContent = groups.length ? groups.join('  |  ') : 'Not evaluated: no expected entities.';
+-    if (typeof Chart !== 'undefined') {
+-      if (chart) chart.destroy();
+-      chart = new Chart($('statusChart'), {
+-        type: 'doughnut',
+-        data: { labels: ['Healthy','Degraded','Down','Unknown'], datasets: [{
+-          data: [s.healthy,s.degraded,s.down,s.unknown],
+-          backgroundColor: ['#7ecb7e','#ffd66e','#ff7b7b','#526174'],
+-        }] },
+-        options: { responsive: true, maintainAspectRatio: false, animation: false,
+-          plugins: { legend: { position: 'bottom', labels: { color: '#8a94a6' } } } },
+-      });
+-    }
+-  }
+-
+-  function renderExceptions(d) {
+-    table($('exceptions'), [
+-      { h: 'Entity', v: r => link(`?range=${encodeURIComponent($('rangeSel').value)}&entity_id=${r.entity_id}`,
+-        `${r.kind} / ${r.name}${r.host ? ' @ ' + r.host : ''}`) },
+-      { h: 'Metric', v: r => r.label }, { h: 'State', v: r => status(r.state) },
+-      { h: 'Value', v: r => r.value }, { h: 'Last sample', v: r => stamp(r.last_sample_at) },
+-      { h: 'Signal', v: r => r.silent ? 'Silent' : r.transitions >= 6 ? `Flapping · ${r.transitions} changes` : r.recovered_at ? `Recovered ${stamp(r.recovered_at)}` : '' },
+-    ], d.exceptions, d.summary.evaluated ? 'No exceptions in the selected sample.' : 'Not evaluated: no expected, applicable entities exist.');
+-  }
+-
+-  function renderAvailability(d) {
+-    table($('availability'), [
+-      { h: 'Group', v: r => r.group }, { h: 'Entities', n: 1, v: r => fmt(r.entities) },
+-      { h: 'Uptime', n: 1, v: r => pct(r.uptime_pct) }, { h: 'Measured share', n: 1, v: r => pct(r.measured_pct) },
+-      { h: 'Incidents', n: 1, v: r => fmt(r.incidents) },
+-      { h: 'Longest outage', n: 1, v: r => duration(r.longest_outage_seconds) },
+-      { h: 'Mean recovery', n: 1, v: r => duration(r.mttr_seconds) },
+-    ], d.availability, 'Not evaluated: no availability metrics have measured samples in this period.');
+-  }
+-
+-  function renderCapacity(d) {
+-    table($('capacity'), [
+-      { h: 'Entity / metric', v: r => link(`?entity_id=${r.entity_id}`, `${r.kind} / ${r.name} · ${r.label}`) },
+-      { h: 'Current', n: 1, v: r => `${fmt(r.value)} ${r.unit}` },
+-      { h: 'Warning / critical', n: 1, v: r => `${fmt(r.warning)} / ${fmt(r.critical)} ${r.unit}` },
+-      { h: 'Time to limit (estimate)', n: 1, v: r => r.hours >= 336 ? duration(r.seconds_to_limit) : 'Insufficient history (<14 days)' },
+-      { h: 'History (hours)', n: 1, v: r => fmt(r.hours) },
+-    ], d.capacity, 'Not evaluated: no gauges with configured critical limits and samples.');
+-  }
+-
+-  function renderBlindSpots(d) {
+-    table($('blindEntities'), [
+-      { h: 'Entity', v: r => link(`?entity_id=${r.entity_id}`, `${r.kind} / ${r.name}`) },
+-      { h: 'Host', v: r => r.host }, { h: 'Issue', v: r => r.state }, { h: 'Last seen', v: r => stamp(r.last_seen_at) },
+-    ], d.blind_spots.entities, 'No stale expected entities.');
+-    table($('blindLogs'), [
+-      { h: 'Log source', v: r => r.name || r.host }, { h: 'Host', v: r => r.host },
+-      { h: 'Last message', v: r => stamp(r.last_message_at) }, { h: 'Last roll-up', v: r => stamp(r.last_rollup_at) },
+-      { h: 'Silent', n: 1, v: r => duration(r.silent_seconds) },
+-    ], d.blind_spots.log_sources, 'No known log sources have been silent for five minutes.');
+-  }
+-
+-  function renderInventoryAndDelivery(d) {
+-    table($('inventory'), [
+-      { h: 'Change', v: r => r.change }, { h: 'Entity', v: r => `${r.kind} / ${r.name} @ ${r.host}` },
+-      { h: 'When', v: r => stamp(r.at) }, { h: 'Old tags', v: r => safeJson(r.old_tags) },
+-      { h: 'New tags', v: r => safeJson(r.new_tags) },
+-    ], d.inventory_changes, 'No inventory changes recorded.');
+-    table($('delivery'), [
+-      { h: 'Channel', v: r => r.channel }, { h: 'Total', n: 1, v: r => fmt(r.total) },
+-      { h: 'Sent', n: 1, v: r => fmt(r.sent) }, { h: 'Failed', n: 1, v: r => fmt(r.failed) },
+-      { h: 'Read', n: 1, v: r => fmt(r.read) }, { h: 'Queued', n: 1, v: r => fmt(r.queued) },
+-      { h: 'Median delivery', n: 1, v: r => duration(r.median_delivery_seconds) },
+-      { h: 'Median time to read', n: 1, v: r => duration(r.median_time_to_read_seconds) },
+-    ], d.delivery, 'Not evaluated: no notification delivery records in this period.');
+-  }
+-
+-  function renderDrilldown(d) {
+-    const area = $('drillSection'), drill = d.drilldown;
+-    if (!drill) { area.style.display = 'none'; return; }
+-    area.style.display = '';
+-    const e = drill.entity;
+-    $('entityMeta').textContent = `${e.kind} / ${e.name} @ ${e.host || '(no host)'} · tags ${safeJson(e.tags)} · ${e.applicable ? 'applicable' : 'not applicable'} · ${e.expected ? 'expected' : 'not expected'} · first seen ${stamp(e.first_seen_at)} · last seen ${stamp(e.last_seen_at)}`;
+-    table($('timeline'), [
+-      { h: 'Metric', v: r => r.metric_code }, { h: 'State', v: r => status(r.state) },
+-      { h: 'Started', v: r => stamp(r.started_at) }, { h: 'Ended', v: r => stamp(r.ended_at) },
+-      { h: 'Reason', v: r => r.reason }, { h: 'Value', v: r => r.value_num ?? r.value_text },
+-    ], drill.timeline, 'No state transitions recorded in this period.');
+-    table($('metricHistory'), [
+-      { h: 'Hour', v: r => stamp(r.hour) }, { h: 'Metric', v: r => r.label },
+-      { h: 'Samples', n: 1, v: r => fmt(r.sample_count) },
+-      { h: 'Healthy / degraded / down / unknown', n: 1, v: r => `${r.healthy_n} / ${r.degraded_n} / ${r.down_n} / ${r.unknown_n}` },
+-      { h: 'Min / avg / max', n: 1, v: r => [r.min_value,r.avg_value,r.max_value].map(fmt).join(' / ') },
+-      { h: 'Last', n: 1, v: r => r.last_value_num ?? r.last_value_text },
+-    ], drill.metrics, 'No hourly metric samples in this period.');
+-    const series = [...new Set(drill.metrics.filter(r => r.avg_value != null).map(r => r.metric_code))];
+-    if (typeof Chart !== 'undefined' && series.length) {
+-      const sorted = drill.metrics.filter(r => r.avg_value != null).slice().reverse();
+-      const labels = [...new Set(sorted.map(r => stamp(r.hour)))];
+-      if (window.entityChartInstance) window.entityChartInstance.destroy();
+-      window.entityChartInstance = new Chart($('entityChart'), {
++      const card = node('div', null, 'fact');
++      card.appendChild(node('span', label, 'muted'));
++      card.appendChild(node('strong', value));
++      facts.appendChild(card);
++    });
++    renderGroups(data.group_states || []);
++  }
++
++  function renderGroups(groups) {
++    const root = clear($('groupBars'));
++    if (!groups.length) {
++      root.appendChild(node('div', 'Not evaluated: no group data.', 'empty'));
++      return;
++    }
++    groups.slice(0, 30).forEach(group => {
++      const row = node('div', null, 'group-row');
++      row.appendChild(node('span', group.label || group.group || 'Unspecified'));
++      const bar = node('div', null, 'stack');
++      bar.setAttribute('role', 'group');
++      bar.setAttribute('aria-label', `${group.label || group.group}: ${states.map(s => `${labels[s]} ${group[s] || 0}`).join(', ')}`);
++      states.forEach(state => {
++        const count = Number(group[state] || 0);
++        if (!count) return;
++        const segment = node('button', null, state);
++        segment.type = 'button';
++        segment.style.flexGrow = String(count);
++        segment.title = `${labels[state]}: ${count} in ${group.label || group.group}`;
++        segment.setAttribute('aria-label', segment.title);
++        segment.addEventListener('click', () => showState(state, `${group.label || group.group} · ${labels[state]}`, group.entities?.[state]));
++        bar.appendChild(segment);
++      });
++      row.appendChild(bar);
++      row.appendChild(node('span', states.map(s => `${s}: ${fmt(group[s] || 0)}`).join(' · ')));
++      root.appendChild(row);
++    });
++  }
++
++  function statusBadge(state, text) {
++    return node('span', text || labels[state] || state || 'Unknown', `badge ${state || 'unknown'}`);
++  }
++
++  function renderExceptionTable(host, exceptions) {
++    const tableHost = node('div');
++    renderCompactTable(tableHost, [
++      ['Entity / kind', row => `${row.entity_name || row.name || row.entity || '—'} / ${row.kind || '—'}`],
++      ['What is wrong', row => row.reason || row.label || row.metric || 'Exception'],
++      ['Value / limit', row => `${row.value ?? '—'}${row.threshold == null ? '' : ` / ${row.threshold}`}`],
++      ['Since / duration', row => `${stamp(row.since || row.state_since)} · ${duration(row.duration_seconds)}`],
++      ['State', row => row.state || 'unknown'],
++      ['Trend', row => row.trend || (row.transitions >= 6 ? `Flapping (${row.transitions})` : '—')],
++    ], exceptions, 'No exceptions for this host.');
++    host.appendChild(tableHost);
++  }
++
++  function matchesFilters(host, exceptions) {
++    const state = $('stateFilter').value;
++    const hostFilter = $('hostFilter').value;
++    const kind = $('kindFilter').value;
++    const search = $('textFilter').value.trim().toLowerCase();
++    const tagSearch = $('tagFilter').value.trim().toLowerCase();
++    const changed = $('changedFilter').checked;
++    if (hostFilter && host.name !== hostFilter && host.ip !== hostFilter) return false;
++    const hostExceptions = exceptions.filter(item => {
++      if (state && item.state !== state) return false;
++      if (kind && item.kind !== kind) return false;
++      if (changed && !item.changed_24h) return false;
++      const text = `${item.entity_name || item.name || ''} ${item.kind || ''} ${item.metric || ''} ${item.label || ''} ${item.reason || ''} ${host.name || ''} ${host.ip || ''}`.toLowerCase();
++      if (search && !text.includes(search)) return false;
++      if (tagSearch) {
++        const [tagKey, ...tagParts] = tagSearch.split('=');
++        const expectedValue = tagParts.join('=').trim();
++        const actualValue = String((host.tags || {})[tagKey.trim()] || '').toLowerCase();
++        if (!expectedValue || actualValue !== expectedValue) return false;
++      }
++      return true;
++    });
++    return { hostExceptions, visible: !state || hostExceptions.length > 0 };
++  }
++
++  function renderHostCards(data) {
++    const hostRoot = clear($('hostCards'));
++    const sharedRoot = clear($('sharedCards'));
++    const hosts = data.host_cards || [];
++    const allExceptions = data.exceptions || [];
++    let healthy = 0;
++    const kinds = new Set();
++    hosts.forEach(host => (host.exceptions || []).forEach(item => kinds.add(item.kind)));
++    const hostSelect = $('hostFilter');
++    const selectedHost = hostSelect.value;
++    clear(hostSelect);
++    hostSelect.appendChild(new Option('All hosts', ''));
++    hosts.forEach(host => hostSelect.appendChild(new Option(`${host.name}${host.ip ? ` · ${host.ip}` : ''}`, host.name)));
++    if ([...hostSelect.options].some(option => option.value === selectedHost)) hostSelect.value = selectedHost;
++    const kindSelect = $('kindFilter');
++    const selectedKind = kindSelect.value;
++    clear(kindSelect);
++    kindSelect.appendChild(new Option('All kinds', ''));
++    [...kinds].sort().forEach(kind => kindSelect.appendChild(new Option(kind, kind)));
++    if ([...kindSelect.options].some(option => option.value === selectedKind)) kindSelect.value = selectedKind;
++
++    hosts.forEach(host => {
++      const exceptions = host.exceptions || allExceptions.filter(item =>
++        item.host_name === host.name || item.host === host.name || item.host === host.ip);
++      const matched = matchesFilters(host, exceptions);
++      if (!matched.visible) return;
++      if (!matched.hostExceptions.length) { healthy++; return; }
++      const card = document.createElement('details');
++      card.className = 'host-card';
++      card.open = host.state === 'down' || (host.counts?.down || 0) > 0;
++      const summary = document.createElement('summary');
++      const line = node('div', null, 'host-summary');
++      const identity = node('div');
++      identity.appendChild(node('h3', `${host.name || 'Unnamed host'}${host.ip ? ` · ${host.ip}` : ''}`));
++      identity.appendChild(node('div', `${host.os || host.os_name || 'OS unknown'} · ${host.agent_version || 'Agent version unknown'}`, 'muted'));
++      identity.appendChild(node('div', JSON.stringify(host.tags || {}), 'host-tags'));
++      line.appendChild(identity);
++      line.appendChild(statusBadge(host.state, `${host.state || 'unknown'} · ${(host.counts?.down || 0)} down, ${(host.counts?.degraded || 0)} degraded, ${(host.counts?.unknown || 0)} unknown`));
++      line.appendChild(node('div', `Last seen ${stamp(host.last_seen_at)} · score ${pct(host.health_score_pct)} (${host.healthy_entities || 0}/${host.expected_entities || 0} entities healthy)`, 'host-tags'));
++      line.appendChild(node('div', 'Expand for exceptions and host detail', 'muted'));
++      summary.appendChild(line);
++      card.appendChild(summary);
++      renderExceptionTable(card, matched.hostExceptions);
++      const detailButton = node('button', 'Open host detail');
++      detailButton.type = 'button';
++      detailButton.addEventListener('click', event => {
++        event.preventDefault();
++        loadHostDetail(host);
++      });
++      card.appendChild(detailButton);
++      hostRoot.appendChild(card);
++    });
++    $('healthyHosts').textContent = healthy ? `${healthy} hosts have no matching exceptions.` : 'No healthy hosts to summarize for the current filters.';
++
++    (data.shared_cards || []).forEach(group => {
++      const card = document.createElement('details');
++      card.className = 'host-card';
++      const summary = document.createElement('summary');
++      summary.appendChild(node('h3', `Shared / platform · ${group.kind} · ${group.exceptions?.length || 0} exceptions`));
++      card.appendChild(summary);
++      renderExceptionTable(card, group.exceptions || []);
++      sharedRoot.appendChild(card);
++    });
++  }
++
++  async function loadHostDetail(host) {
++    try {
++      const params = new URLSearchParams({ range: $('rangeSel').value, entity_id: String(host.entity_id) });
++      const response = await fetch(`/api/reports/health.php?${params}`, { cache: 'no-store' });
++      const data = await response.json();
++      if (!response.ok || !data.ok) throw new Error(data.error || `Host detail request failed (${response.status})`);
++      renderHostDetail(host, data.drilldown);
++    } catch (error) {
++      $('verdict').textContent = `Unable to load host detail: ${error.message || error}`;
++    }
++  }
++
++  function renderHostDetail(host, drill) {
++    const section = $('hostDetail');
++    section.hidden = false;
++    const body = clear($('hostDetailBody'));
++    body.appendChild(node('p', `${host.name} · ${host.ip || 'IP unknown'} · ${host.os || 'OS unknown'} · tags ${JSON.stringify(host.tags || {})}`));
++    const inventory = drill?.host_inventory;
++    if (inventory) {
++      const fields = ['fqdn','os_name','os_version','os_build','kernel','architecture','virtualization',
++        'cpu_model','cpu_cores','ram_total_bytes','timezone_name','boot_time','domain_name','agent_version','config_version'];
++      const details = document.createElement('details');
++      details.appendChild(node('summary', 'Identity and inventory'));
++      const list = document.createElement('dl');
++      fields.forEach(key => {
++        if (inventory[key] == null) return;
++        list.appendChild(node('dt', key));
++        list.appendChild(node('dd', inventory[key]));
++      });
++      details.appendChild(list);
++      if (inventory.sensitive_inventory && Object.keys(inventory.sensitive_inventory).length) {
++        const sensitive = document.createElement('details');
++        sensitive.appendChild(node('summary', 'Sensitive admin-approved inventory'));
++        sensitive.appendChild(node('pre', JSON.stringify(inventory.sensitive_inventory, null, 2)));
++        details.appendChild(sensitive);
++      }
++      body.appendChild(details);
++    }
++    drill = drill || {};
++    renderCompactTable(body, [
++      ['Metric / event', row => row.label || row.metric_code || row.name],
++      ['State / value', row => `${row.state || '—'} · ${row.value_num ?? row.value_text ?? row.value ?? '—'}`],
++      ['When', row => stamp(row.started_at || row.hour || row.at)],
++      ['Details', row => row.reason || row.details || '—'],
++    ], [...(drill.timeline || []), ...(drill.metrics || []), ...(host.recent_events || [])], 'No host history is available.');
++    const values = (drill.metrics || []).filter(row => row.avg_value != null);
++    if (hostChart) hostChart.destroy();
++    if (typeof Chart !== 'undefined' && values.length) {
++      const hours = [...new Set(values.map(row => stamp(row.hour)))].reverse();
++      const codes = [...new Set(values.map(row => row.metric_code))];
++      hostChart = new Chart($('hostChart'), {
+         type: 'line',
+-        data: { labels, datasets: series.map((code, i) => ({
+-          label: code, data: labels.map(label => {
+-            const point = sorted.find(r => stamp(r.hour) === label && r.metric_code === code);
+-            return point ? point.avg_value : null;
++        data: { labels: hours, datasets: codes.map((code, index) => ({
++          label: code, data: hours.map(hour => {
++            const point = values.find(row => stamp(row.hour) === hour && row.metric_code === code);
++            return point ? Number(point.avg_value) : null;
+           }),
+-          borderColor: ['#6ea8fe','#7ecb7e','#ffd66e','#ff7b7b','#b58cff'][i % 5],
++          borderColor: ['#84baff','#91d59b','#ffd078','#ff9292'][index % 4],
+           tension: .2, pointRadius: 1, spanGaps: true,
+         })) },
+         options: { responsive: true, maintainAspectRatio: false, animation: false,
+-          plugins: { legend: { labels: { color: '#8a94a6' } } },
+-          scales: { x: { ticks: { color: '#8a94a6', maxTicksLimit: 12 } },
+-                    y: { ticks: { color: '#8a94a6' } } } },
+-      });
+-    }
+-  }
+-
+-  function populateEntityOptions(d) {
+-    const select = $('entitySel'), selected = new URLSearchParams(location.search).get('entity_id') || '';
+-    const previous = select.value;
+-    clear(select);
+-    select.appendChild(new Option('Select an entity…', ''));
+-    d.entity_options.forEach(item => select.appendChild(new Option(item.label, item.entity_id)));
+-    if (d.drilldown && ![...select.options].some(o => o.value === String(d.drilldown.entity.entity_id))) {
+-      const e = d.drilldown.entity;
+-      select.appendChild(new Option(`${e.kind} / ${e.name}${e.host ? ' @ ' + e.host : ''}`, e.entity_id));
+-    }
+-    const target = selected || previous;
+-    if (target && [...select.options].some(o => o.value === target)) select.value = target;
+-  }
+-
+-  function render(d) {
+-    const p = new URLSearchParams(location.search);
+-    $('period').textContent = `${d.period.label}: ${periodDate(d.period.from)} – ${periodDate(d.period.to)}`;
+-    $('generated').textContent = `Generated ${stamp(d.generated_at)}`;
+-    populateEntityOptions(d);
+-    renderSummary(d); renderExceptions(d); renderAvailability(d); renderCapacity(d);
+-    renderBlindSpots(d); renderInventoryAndDelivery(d);
+-    table($('anomalies'), [
+-      { h: 'Entity / metric', v: r => link(`?entity_id=${r.entity_id}`, `${r.kind} / ${r.name} · ${r.label}`) },
+-      { h: 'Hour', v: r => stamp(r.hour) }, { h: 'Value', n: 1, v: r => fmt(r.value) },
+-      { h: '7-day baseline', n: 1, v: r => fmt(r.baseline) }, { h: 'Std deviation', n: 1, v: r => fmt(r.deviation) },
+-    ], d.anomalies, 'Not evaluated: 168 hours of baseline history are required.');
+-    table($('pipeline'), [
+-      { h: 'Metric', v: r => r.label }, { h: 'State', v: r => status(r.state) },
+-      { h: 'Value', n: 1, v: r => r.value == null ? '—' : `${fmt(r.value)} ${r.unit}` },
+-      { h: 'Last sample', v: r => stamp(r.last_sample_at) },
+-    ], d.pipeline, 'Not evaluated: pipeline metrics are not configured.');
+-    renderDrilldown(d);
+-    $('banner').textContent = '';
+-    if (!d.summary.evaluated) $('banner').appendChild(el('div', 'banner', 'Health report is not evaluated: no expected, applicable entities are configured.'));
++          plugins: { legend: { labels: { color: '#a8b4c6' } } } },
++      });
++    }
++    section.scrollIntoView({ behavior: 'smooth', block: 'start' });
++  }
++
++  function renderSectionTable(id, rows, fields, empty) {
++    const columns = fields.slice(0, 5).map(([label, key]) => [
++      label, row => typeof key === 'function' ? key(row) : row[key],
++    ]);
++    renderCompactTable($(id), columns, rows || [], empty);
++  }
++
++  function renderSections(data) {
++    renderSectionTable('availability', data.availability, [
++      ['Group', 'group'], ['Uptime', row => `${pct(row.uptime_pct)} · ${pct(row.measured_pct)} measured`],
++      ['Incidents', row => fmt(row.incidents)], ['Longest / MTTR', row => `${duration(row.longest_outage_seconds)} / ${duration(row.mttr_seconds)}`],
++    ], 'Not evaluated: no measured availability samples.');
++    renderSectionTable('capacity', data.capacity, [
++      ['Entity / metric', row => `${row.kind} / ${row.name} · ${row.label}`],
++      ['Current / limit', row => `${fmt(row.value)} ${row.unit} / ${fmt(row.critical)} ${row.unit}`],
++      ['Time to threshold (estimate)', row => row.hours >= 336 ? duration(row.seconds_to_limit) : 'Insufficient history'],
++      ['History', row => `${fmt(row.hours)} hourly points`],
++    ], 'No configured gauge thresholds.');
++    renderSectionTable('blindSpots', [...(data.blind_spots?.entities || []), ...(data.blind_spots?.log_sources || [])], [
++      ['Source', row => `${row.kind || 'Log source'} / ${row.name || row.client_name || '—'}`],
++      ['Host', row => row.host || row.source_ip],
++      ['Issue / last seen', row => `${row.state || 'Silent'} · ${stamp(row.last_seen_at || row.last_message_at)}`],
++    ], 'No known blind spots.');
++    renderSectionTable('anomalies', data.anomalies, [
++      ['Entity / metric', row => `${row.kind} / ${row.name} · ${row.label}`],
++      ['Observed / baseline', row => `${fmt(row.value)} / ${fmt(row.baseline)}`],
++      ['When / baseline n', row => `${stamp(row.hour)} / ${fmt(row.baseline_hours)}`],
++    ], 'Not evaluated: seven full days of baseline history are required.');
++    renderSectionTable('inventory', data.inventory_changes, [
++      ['Change', 'change'], ['Entity', row => `${row.kind} / ${row.name}`],
++      ['When', row => stamp(row.at)], ['Tags', row => `${JSON.stringify(row.old_tags || {})} → ${JSON.stringify(row.new_tags || {})}`],
++    ], 'No inventory changes recorded.');
++    renderSectionTable('delivery', data.delivery, [
++      ['Channel', 'channel'], ['Sent / failed / queued', row => `${fmt(row.sent)} / ${fmt(row.failed)} / ${fmt(row.queued)}`],
++      ['Read', 'read'], ['Median delivery / read', row => `${duration(row.median_delivery_seconds)} / ${duration(row.median_time_to_read_seconds)}`],
++    ], 'Not evaluated: no delivery records.');
++    renderSectionTable('pipeline', data.pipeline, [
++      ['Metric', 'label'], ['State', row => row.state || 'unknown'],
++      ['Value', row => row.value == null ? '—' : `${fmt(row.value)} ${row.unit || ''}`],
++      ['Last sample', row => stamp(row.last_sample_at)],
++    ], 'Pipeline metrics not configured; missing data is unknown.');
++  }
++
++  function render(data) {
++    report = data;
++    $('periodLabel').textContent = `${data.period.label}: ${String(data.period.from).slice(0, 10)} – ${String(data.period.to).slice(0, 10)}`;
++    $('generated').textContent = `Generated ${stamp(data.generated_at)}`;
++    renderSummary(data);
++    renderHostCards(data);
++    renderSections(data);
+   }
+ 
+   async function load() {
+-    $('period').textContent = 'Loading…';
+-    const query = periodQuery();
+-    const response = await fetch('/api/reports/health.php?' + query, { cache: 'no-store' });
+-    const text = await response.text();
+-    let data;
+-    try { data = JSON.parse(text); } catch { data = { ok: false, error: 'Bad response from server' }; }
+-    if (!data.ok) {
+-      const banner = clear($('banner')); banner.appendChild(el('div', 'banner', data.error || 'The report could not be built.'));
+-      $('period').textContent = '';
+-      return;
+-    }
+-    history.replaceState(null, '', '?' + query);
+-    render(data);
+-  }
+-
+-  const params = new URLSearchParams(location.search), range = params.get('range');
+-  if (range && [...$('rangeSel').options].some(o => o.value === range)) $('rangeSel').value = range;
+-  if (range === 'custom') { $('fromD').value = params.get('from') || ''; $('toD').value = params.get('to') || ''; }
+-  updateCustom();
+-  $('rangeSel').addEventListener('change', updateCustom);
+-  $('goBtn').addEventListener('click', load);
+-  $('entitySel').addEventListener('change', load);
++    const range = $('rangeSel').value;
++    const params = new URLSearchParams({ range });
++    $('verdict').textContent = 'Loading health summary…';
++    try {
++      const response = await fetch(`/api/reports/health.php?${params}`, { cache: 'no-store' });
++      const data = await response.json();
++      if (!response.ok || !data.ok) throw new Error(data.error || `Report request failed (${response.status})`);
++      render(data);
++    } catch (error) {
++      $('verdict').textContent = 'Health report unavailable.';
++      $('topIssues').textContent = String(error.message || error);
++    }
++  }
++
++  ['stateFilter', 'hostFilter', 'kindFilter', 'tagFilter', 'textFilter', 'changedFilter'].forEach(id => {
++    $(id).addEventListener('input', () => report && renderHostCards(report));
++    $(id).addEventListener('change', () => report && renderHostCards(report));
++  });
++  $('refreshBtn').addEventListener('click', load);
++  $('rangeSel').addEventListener('change', load);
+   $('printBtn').addEventListener('click', () => window.print());
++  $('closeDialog').addEventListener('click', () => $('stateDialog').close());
+   load();
+ })();
+--- a/health_aggregate.py
++++ b/health_aggregate.py
+@@ -259,7 +259,7 @@
+         """SELECT s.entity_id,s.metric_code,s.current_state,s.last_sample_at,
+                   s.last_value_num,s.last_value_text,d.stale_after_seconds,d.alert_on_breach
+              FROM health_metric_state s JOIN health_metric_def d USING(metric_code)
+-            WHERE s.current_state <> 'unknown'
++            WHERE s.current_state NOT IN ('unknown','not_applicable')
+               AND s.last_sample_at < %s - make_interval(secs => d.stale_after_seconds)
+             ORDER BY s.entity_id,s.metric_code""",
+         (now,)
+--- a/health_engine.py
++++ b/health_engine.py
+@@ -9,6 +9,8 @@
+         return 'not_applicable'
+     if metric_type == 'state':
+         value = (value_text or '').strip().lower()
++        if value == 'not_applicable':
++            return 'not_applicable'
+         if value in ('up', 'healthy', 'running', 'ok', 'success'):
+             return 'healthy'
+         if value in ('degraded', 'warning'):
+@@ -41,7 +43,7 @@
+     if current == 'not_applicable':
+         current = 'unknown'
+     if current == 'unknown':
+-        if candidate in ('healthy',):
++        if candidate == 'healthy':
+             return candidate, None, 0, 0, True
+         n = candidate_n + 1 if candidate_state == candidate else 1
+         if n >= 3:
+--- a/scripts/operational_health_migration.sql
++++ b/scripts/operational_health_migration.sql
+@@ -87,7 +87,6 @@
+     ('heartbeat_state','host','%'),
+     ('cpu_usage','host','%'),
+     ('memory_usage','host','%'),
+-    ('disk_usage','host','%'),
+     ('service_state','service','%')
+ ON CONFLICT DO NOTHING;
+ 
+@@ -236,6 +235,7 @@
+     token_hash   char(64) PRIMARY KEY,
+     description  varchar(160) NOT NULL,
+     entity_prefix varchar(160) NOT NULL,
++    bound_host   varchar(160),
+     max_entities integer NOT NULL DEFAULT 1000 CHECK (max_entities BETWEEN 1 AND 50000),
+     max_label_values integer NOT NULL DEFAULT 100 CHECK (max_label_values BETWEEN 1 AND 10000),
+     max_batch    integer NOT NULL DEFAULT 500 CHECK (max_batch BETWEEN 1 AND 1000),
+@@ -244,6 +244,7 @@
+     last_used_at timestamptz
+ );
+ ALTER TABLE health_ingest_token ADD COLUMN IF NOT EXISTS max_label_values integer NOT NULL DEFAULT 100;
++ALTER TABLE health_ingest_token ADD COLUMN IF NOT EXISTS bound_host varchar(160);
+ 
+ CREATE TABLE IF NOT EXISTS health_ingest_audit (
+     audit_id    bigserial PRIMARY KEY,
+@@ -285,3 +286,177 @@
+ CREATE INDEX IF NOT EXISTS idx_notification_log_time ON notification_log (queued_at, channel, status);
+ CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_log_ui_notification
+     ON notification_log (notification_id) WHERE notification_id IS NOT NULL;
++
++INSERT INTO health_metric_def
++    (metric_code,label,metric_type,unit,bad_direction,warning_threshold,critical_threshold,
++     sample_interval_seconds,stale_after_seconds,availability_metric,alert_on_breach)
++VALUES
++    ('cpu_iowait_pct','CPU I/O wait','gauge','%','high',10,25,60,180,false,true),
++    ('cpu_steal_pct','CPU steal time','gauge','%','high',10,25,60,180,false,true),
++    ('load_per_core','Load per CPU core','gauge','ratio','high',1.5,3,60,180,false,true),
++    ('memory_available_bytes','Available memory','gauge','bytes','low',1073741824,536870912,60,180,false,true),
++    ('swap_used_pct','Swap utilization','gauge','%','high',50,85,60,180,false,true),
++    ('disk_free_bytes','Filesystem free space','gauge','bytes','low',10737418240,2147483648,300,900,false,true),
++    ('disk_inode_used_pct','Filesystem inode utilization','gauge','%','high',85,95,300,900,false,true),
++    ('disk_read_bytes_rate','Disk read throughput','gauge','bytes/s','high',NULL,NULL,60,180,false,false),
++    ('disk_write_bytes_rate','Disk write throughput','gauge','bytes/s','high',NULL,NULL,60,180,false,false),
++    ('network_state','Network interface state','state','','state',NULL,NULL,60,180,true,true),
++    ('network_rx_bytes_rate','Network receive throughput','gauge','bytes/s','high',NULL,NULL,60,180,false,false),
++    ('network_tx_bytes_rate','Network transmit throughput','gauge','bytes/s','high',NULL,NULL,60,180,false,false),
++    ('network_errors_rate','Network errors','count','errors/s','high',1,10,60,180,false,true),
++    ('network_drops_rate','Network drops','count','drops/s','high',1,10,60,180,false,true),
++    ('tcp_connections','TCP connections','count','connections','high',500,2000,60,180,false,true),
++    ('process_count','Process count','count','processes','high',NULL,NULL,60,180,false,false),
++    ('process_zombies','Zombie process count','count','processes','high',1,5,60,180,false,true),
++    ('service_restart_count','Service restarts','count','restarts','high',3,10,300,900,false,true),
++    ('security_event_count','Security event count','count','events','high',NULL,NULL,300,900,false,false),
++    ('agent_queue_depth','Agent offline queue depth','gauge','items','high',5000,20000,60,180,false,true),
++    ('agent_oldest_queue_age','Oldest queued sample age','age','seconds','high',300,1800,60,180,false,true),
++    ('agent_clock_skew','Agent clock skew','age','seconds','high',60,300,60,180,false,true),
++    ('agent_cpu_pct','Watcher CPU utilization','gauge','%','high',1,5,60,180,false,true),
++    ('agent_memory_bytes','Watcher memory use','gauge','bytes','high',104857600,268435456,60,180,false,true),
++    ('collector_state','Collector status','state','','state',NULL,NULL,300,900,false,true),
++    ('time_sync_state','Time synchronization state','state','','state',NULL,NULL,3600,10800,false,true),
++    ('firewall_state','Firewall state','state','','state',NULL,NULL,3600,10800,false,true),
++    ('antivirus_state','Antivirus state','state','','state',NULL,NULL,3600,10800,false,true),
++    ('selinux_state','SELinux state','state','','state',NULL,NULL,3600,10800,false,true),
++    ('apparmor_state','AppArmor state','state','','state',NULL,NULL,3600,10800,false,true),
++    ('disk_read_iops','Disk read operations','gauge','IOPS','high',NULL,NULL,60,180,false,false),
++    ('disk_write_iops','Disk write operations','gauge','IOPS','high',NULL,NULL,60,180,false,false),
++    ('disk_latency_ms','Disk latency','gauge','ms','high',50,200,60,180,false,true),
++    ('disk_utilization_pct','Disk utilization','gauge','%','high',80,95,60,180,false,true)
++ON CONFLICT (metric_code) DO NOTHING;
++
++INSERT INTO health_metric_template(metric_code,kind_pattern,name_pattern) VALUES
++    ('network_state','interface','%'),
++    ('network_rx_bytes_rate','interface','%'),
++    ('network_tx_bytes_rate','interface','%'),
++    ('network_errors_rate','interface','%'),
++    ('network_drops_rate','interface','%'),
++    ('disk_usage','filesystem','%'),
++    ('disk_free_bytes','filesystem','%'),
++    ('disk_inode_used_pct','filesystem','%'),
++    ('disk_read_bytes_rate','filesystem','%'),
++    ('disk_write_bytes_rate','filesystem','%'),
++    ('disk_read_iops','filesystem','%'),
++    ('disk_write_iops','filesystem','%'),
++    ('disk_latency_ms','filesystem','%'),
++    ('service_restart_count','service','%'),
++    ('collector_state','collector','%')
++ON CONFLICT DO NOTHING;
++
++UPDATE health_metric_template
++   SET enabled=false
++ WHERE metric_code='disk_usage' AND kind_pattern='host' AND name_pattern='%'
++   AND tag_key IS NULL AND tag_value IS NULL;
++UPDATE health_metric_template
++   SET enabled=false
++ WHERE metric_code='disk_utilization_pct' AND kind_pattern='filesystem' AND name_pattern='%'
++   AND tag_key IS NULL AND tag_value IS NULL;
++
++-- Host inventory is intentionally separate from metric labels: inventory can
++-- contain sensitive account, group, and installed-software identifiers.
++CREATE TABLE IF NOT EXISTS health_host_inventory (
++    entity_id          bigint PRIMARY KEY REFERENCES health_entity(entity_id) ON DELETE CASCADE,
++    fqdn               varchar(255),
++    ips                jsonb NOT NULL DEFAULT '[]'::jsonb,
++    macs               jsonb NOT NULL DEFAULT '[]'::jsonb,
++    os_name            varchar(120),
++    os_version         varchar(160),
++    os_build           varchar(160),
++    kernel             varchar(160),
++    architecture       varchar(60),
++    virtualization     varchar(120),
++    cpu_model          varchar(255),
++    cpu_cores          integer,
++    ram_total_bytes    bigint,
++    filesystems        jsonb NOT NULL DEFAULT '[]'::jsonb,
++    timezone_name      varchar(100),
++    boot_time          timestamptz,
++    domain_name        varchar(255),
++    agent_version      varchar(80),
++    config_version     varchar(80),
++    sensitive_inventory jsonb NOT NULL DEFAULT '{}'::jsonb,
++    inventory_updated_at timestamptz NOT NULL DEFAULT now(),
++    CHECK (cpu_cores IS NULL OR cpu_cores BETWEEN 1 AND 4096),
++    CHECK (ram_total_bytes IS NULL OR ram_total_bytes >= 0),
++    CHECK (jsonb_typeof(ips) = 'array'),
++    CHECK (jsonb_typeof(macs) = 'array'),
++    CHECK (jsonb_typeof(filesystems) = 'array'),
++    CHECK (jsonb_typeof(sensitive_inventory) = 'object')
++);
++
++CREATE TABLE IF NOT EXISTS health_collector_config (
++    config_id   bigserial PRIMARY KEY,
++    scope_kind  varchar(12) NOT NULL CHECK (scope_kind IN ('global','tag','host')),
++    scope_key   varchar(160) NOT NULL DEFAULT '',
++    tag_key     varchar(80),
++    tag_value   varchar(160),
++    entity_id   bigint REFERENCES health_entity(entity_id) ON DELETE CASCADE,
++    config      jsonb NOT NULL DEFAULT '{}'::jsonb,
++    enabled     boolean NOT NULL DEFAULT true,
++    updated_at  timestamptz NOT NULL DEFAULT now(),
++    CHECK (jsonb_typeof(config) = 'object'),
++    CHECK (
++       (scope_kind='global' AND scope_key='' AND tag_key IS NULL AND tag_value IS NULL AND entity_id IS NULL)
++       OR (scope_kind='tag' AND tag_key IS NOT NULL AND tag_value IS NOT NULL AND entity_id IS NULL)
++       OR (scope_kind='host' AND entity_id IS NOT NULL AND tag_key IS NULL AND tag_value IS NULL)
++    ),
++    UNIQUE NULLS NOT DISTINCT (scope_kind,scope_key,tag_key,tag_value,entity_id)
++);
++
++CREATE TABLE IF NOT EXISTS health_agent_sequence (
++    token_hash          char(64) PRIMARY KEY REFERENCES health_ingest_token(token_hash) ON DELETE CASCADE,
++    entity_id           bigint REFERENCES health_entity(entity_id) ON DELETE CASCADE,
++    last_sequence       bigint NOT NULL DEFAULT 0,
++    sender_time         timestamptz,
++    received_at         timestamptz,
++    clock_skew_seconds  double precision,
++    agent_version       varchar(80),
++    config_version      varchar(80),
++    updated_at          timestamptz NOT NULL DEFAULT now(),
++    CHECK (last_sequence >= 0)
++);
++
++CREATE INDEX IF NOT EXISTS idx_health_collector_config_tag
++    ON health_collector_config (tag_key,tag_value) WHERE enabled AND scope_kind='tag';
++CREATE INDEX IF NOT EXISTS idx_health_collector_config_host
++    ON health_collector_config (entity_id) WHERE enabled AND scope_kind='host';
++
++INSERT INTO health_collector_config(scope_kind,scope_key,config,enabled)
++VALUES (
++    'global','',
++    '{
++      "collectors": {
++        "identity": {"enabled": true, "interval_seconds": 3600, "max_items": 64},
++        "resources": {"enabled": true, "interval_seconds": 30, "max_items": 64},
++        "filesystems": {"enabled": true, "interval_seconds": 300, "max_items": 64},
++        "network": {"enabled": true, "interval_seconds": 60, "max_items": 32},
++        "services": {"enabled": true, "interval_seconds": 300, "max_items": 64, "expected": []},
++        "processes": {"enabled": true, "interval_seconds": 60, "max_items": 32},
++        "security_posture": {"enabled": true, "interval_seconds": 3600, "max_items": 64},
++        "security_events": {"enabled": true, "interval_seconds": 300, "max_items": 16,
++          "sources": ["Security", "System", "Application", "auth", "audit", "system"]},
++        "agent_health": {"enabled": true, "interval_seconds": 60, "max_items": 64},
++        "logs": {"enabled": false, "interval_seconds": 300, "max_items": 64, "sources": []}
++      }
++    }'::jsonb,
++    true
++)
++ON CONFLICT (scope_kind,scope_key,tag_key,tag_value,entity_id) DO NOTHING;
++
++UPDATE health_collector_config
++   SET config=jsonb_set(config,'{collectors,filesystems,max_items}','64'::jsonb),updated_at=now()
++ WHERE scope_kind='global' AND config #>> '{collectors,filesystems,max_items}'='128';
++UPDATE health_collector_config
++   SET config=jsonb_set(config,'{collectors,network,max_items}','32'::jsonb),updated_at=now()
++ WHERE scope_kind='global' AND config #>> '{collectors,network,max_items}'='64';
++UPDATE health_collector_config
++   SET config=jsonb_set(config,'{collectors,services,max_items}','64'::jsonb),updated_at=now()
++ WHERE scope_kind='global' AND config #>> '{collectors,services,max_items}'='256';
++UPDATE health_collector_config
++   SET config=jsonb_set(config,'{collectors,processes,max_items}','32'::jsonb),updated_at=now()
++ WHERE scope_kind='global' AND config #>> '{collectors,processes,max_items}'='64';
++UPDATE health_collector_config
++   SET config=jsonb_set(config,'{collectors,security_events,max_items}','16'::jsonb),updated_at=now()
++ WHERE scope_kind='global' AND config #>> '{collectors,security_events,max_items}'='128';
+--- /dev/null
++++ b/watcher/health_agent.py
+@@ -0,0 +1,1093 @@
++#!/usr/bin/env python3
++"""Bounded, data-only health collection and durable HTTPS delivery for watchers."""
++import datetime as dt
++import hashlib
++import json
++import logging
++import os
++import platform
++import re
++import socket
++import sqlite3
++import stat
++import ssl
++import subprocess
++import sys
++import time
++import urllib.error
++import urllib.parse
++import urllib.request
++
++try:
++    import psutil
++except ImportError:
++    psutil = None
++
++if os.name != "nt":
++    import grp
++    import pwd
++
++AGENT_VERSION = "2.0"
++SCHEMA_VERSION = 1
++MAX_QUEUE_BYTES = 64 * 1024 * 1024
++MAX_BATCH_BYTES = 1024 * 1024
++MAX_HTTP_BYTES = 1024 * 1024
++MAX_ITEMS = 256
++MAX_RETIRE_BATCH = 32
++MAX_EVENT_RECORDS = 4096
++MAX_OUTPUT_BYTES = 256 * 1024
++ALLOWED_COLLECTORS = {
++    "identity", "resources", "filesystems", "network", "services",
++    "processes", "security_posture", "security_events", "agent_health", "logs",
++}
++LOCAL_EVENT_SOURCES = {"auth", "system", "application", "audit"}
++LOCAL_LOG_SOURCES = {
++    "auth": ("/var/log/auth.log", "/var/log/secure"),
++    "system": ("/var/log/syslog", "/var/log/messages"),
++    "application": (),
++    "audit": ("/var/log/audit/audit.log",),
++}
++PSEUDO_FILESYSTEMS = {
++    "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2",
++    "overlay", "squashfs", "tracefs", "debugfs", "securityfs", "pstore",
++    "autofs", "rpc_pipefs", "fusectl",
++}
++WINDOWS_EVENT_IDS = {
++    "Security": {4624, 4625, 4672, 4698, 4720, 4728, 4732, 4740, 4756, 4771, 4776},
++    "System": {6005, 6006, 6008, 7034, 7036, 7040, 7045, 1074},
++    "Application": {1000, 1001, 1002},
++}
++DEFAULT_INTERVALS = {
++    "identity": 3600, "resources": 30, "filesystems": 300, "network": 60,
++    "services": 300, "processes": 60, "security_posture": 3600,
++    "security_events": 300, "agent_health": 60, "logs": 300,
++}
++
++
++def _now():
++    return dt.datetime.now(dt.timezone.utc)
++
++
++def _finite(value):
++    try:
++        number = float(value)
++        return number if number == number and abs(number) != float("inf") else None
++    except (TypeError, ValueError):
++        return None
++
++
++def _limited_text(value, limit=255):
++    return str(value or "")[:limit]
++
++
++def _safe_command(args, timeout=5, output_limit=MAX_OUTPUT_BYTES):
++    """Run one fixed argument vector; never invoke a shell or accept command text."""
++    completed = subprocess.run(
++        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++        timeout=timeout, check=False, shell=False,
++    )
++    if len(completed.stdout) > output_limit:
++        raise RuntimeError("command output exceeded collector cap")
++    return completed.returncode, completed.stdout.decode("utf-8", errors="replace")
++
++
++def _agent_paths():
++    if os.name == "nt":
++        root = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "OpenSIEM")
++        return (os.path.join(root, "health-agent.json"),
++                os.path.join(root, "health-agent-cache.json"),
++                os.path.join(root, "health-agent.sqlite"))
++    return ("/etc/opensiem/health-agent.json",
++            "/var/lib/opensiem/health-agent-cache.json",
++            "/var/lib/opensiem/health-agent.sqlite")
++
++
++class HealthAgent:
++    def __init__(self, config_path=None, cache_path=None, queue_path=None):
++        default_config, default_cache, default_queue = _agent_paths()
++        self.config_path = config_path or default_config
++        self.cache_path = cache_path or default_cache
++        self.queue_path = queue_path or default_queue
++        self.local = self._read_local_config()
++        self.server_url = self.local.get("server_url", "").rstrip("/")
++        self.host_name = _limited_text(self.local.get("host_name") or platform.node(), 160)
++        self.tags = self._safe_tags(self.local.get("tags", {}))
++        self.ca_file = self.local.get("ca_file")
++        self.token = self.local.get("token", "")
++        self._ssl_context = self._make_ssl_context()
++        self._collector_config = self._load_cached_config()
++        self._server_time = None
++        self._last_run = {}
++        self._rates = {}
++        self._cpu_primed = False
++        self._last_config_fetch = 0.0
++        try:
++            if os.name != "nt" and os.path.exists(self.config_path):
++                mode = stat.S_IMODE(os.stat(self.config_path).st_mode)
++                if mode & 0o077:
++                    logging.error("Health agent config must be owner-only (mode 0600); disabling token use")
++                    self.token = ""
++        except OSError:
++            logging.exception("Could not verify local health-agent config permissions")
++            self.token = ""
++        self._ensure_db()
++        if psutil is not None:
++            try:
++                psutil.cpu_percent(interval=None)
++                self._cpu_primed = True
++            except Exception:
++                logging.exception("Could not prime CPU sampling")
++
++    @staticmethod
++    def _safe_tags(value):
++        if not isinstance(value, dict):
++            return {}
++        tags = {}
++        for key, item in list(value.items())[:16]:
++            if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(key)) and isinstance(item, str) and 0 < len(item) <= 160:
++                tags[str(key)] = item
++        return tags
++
++    def _read_local_config(self):
++        try:
++            with open(self.config_path, "r", encoding="utf-8") as handle:
++                data = json.load(handle)
++            if not isinstance(data, dict):
++                raise ValueError("configuration root must be an object")
++            return data
++        except FileNotFoundError:
++            logging.info("Health agent is not configured; no health samples will be sent")
++            return {}
++        except (OSError, ValueError, json.JSONDecodeError):
++            logging.exception("Could not read local health-agent configuration")
++            return {}
++
++    def _make_ssl_context(self):
++        if self.ca_file:
++            return ssl.create_default_context(cafile=self.ca_file)
++        return ssl.create_default_context()
++
++    def _ensure_db(self):
++        queue_dir = os.path.dirname(os.path.abspath(self.queue_path))
++        os.makedirs(queue_dir, mode=0o700, exist_ok=True)
++        if os.name != "nt":
++            os.chmod(queue_dir, 0o700)
++        with sqlite3.connect(self.queue_path) as db:
++            db.execute("PRAGMA journal_mode=WAL")
++            db.execute("""CREATE TABLE IF NOT EXISTS queue (
++                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
++                payload BLOB NOT NULL,
++                byte_count INTEGER NOT NULL,
++                queued_at TEXT NOT NULL
++            )""")
++            db.execute("CREATE TABLE IF NOT EXISTS counter (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
++            db.execute("CREATE TABLE IF NOT EXISTS file_offset (path TEXT PRIMARY KEY, offset INTEGER NOT NULL)")
++            db.execute("""CREATE TABLE IF NOT EXISTS entity_inventory (
++                collector TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL,
++                PRIMARY KEY(collector,kind,name,host)
++            )""")
++            db.execute("""CREATE TABLE IF NOT EXISTS event_bookmark (
++                source TEXT PRIMARY KEY, record_number INTEGER NOT NULL
++            )""")
++        if os.name != "nt":
++            os.chmod(self.queue_path, 0o600)
++
++    def _db(self):
++        return sqlite3.connect(self.queue_path, timeout=5)
++
++    def _load_cached_config(self):
++        try:
++            with open(self.cache_path, "r", encoding="utf-8") as handle:
++                data = json.load(handle)
++            return self._validate_server_config(data)
++        except FileNotFoundError:
++            return {"config_version": "local-default", "collectors": {}}
++        except (OSError, ValueError, json.JSONDecodeError):
++            logging.exception("Cached health config is invalid; using safe local defaults")
++            return {"config_version": "local-default", "collectors": {}}
++
++    @staticmethod
++    def _validate_server_config(data):
++        if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
++            raise ValueError("unsupported server config version")
++        incoming = data.get("collectors", {})
++        if not isinstance(incoming, dict):
++            raise ValueError("collectors must be an object")
++        result = {}
++        for name, options in incoming.items():
++            if name not in ALLOWED_COLLECTORS or not isinstance(options, dict):
++                raise ValueError("unsupported collector configuration")
++            interval = int(options.get("interval_seconds", DEFAULT_INTERVALS[name]))
++            if not 30 <= interval <= 86400:
++                raise ValueError("collector interval outside bounds")
++            max_items = int(options.get("max_items", 64))
++            if not 1 <= max_items <= MAX_ITEMS:
++                raise ValueError("collector item cap outside bounds")
++            sources = options.get("sources", [])
++            if not isinstance(sources, list) or len(sources) > 100:
++                raise ValueError("collector sources must be a bounded list")
++            if name == "security_events":
++                if any(source not in set(WINDOWS_EVENT_IDS) | LOCAL_EVENT_SOURCES for source in sources):
++                    raise ValueError("security source is not on the local allowlist")
++            if name == "logs" and any(source not in LOCAL_EVENT_SOURCES for source in sources):
++                raise ValueError("log source is not on the local allowlist")
++            result[name] = {
++                "enabled": options.get("enabled") is True,
++                "interval_seconds": interval, "max_items": max_items, "sources": sources,
++                "expected": options.get("expected", []),
++            }
++        return {"config_version": _limited_text(data.get("config_version") or "unknown", 80),
++                "collectors": result}
++
++    def _request(self, url, method="GET", body=None, max_bytes=MAX_HTTP_BYTES):
++        data = None if body is None else json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
++        request = urllib.request.Request(
++            url, data=data, method=method,
++            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json",
++                     "Content-Type": "application/json", "User-Agent": f"OpenSIEM-Health/{AGENT_VERSION}"},
++        )
++        with urllib.request.urlopen(request, context=self._ssl_context, timeout=8) as response:
++            if response.status < 200 or response.status >= 300:
++                raise RuntimeError(f"health endpoint returned HTTP {response.status}")
++            result = response.read(max_bytes + 1)
++            if len(result) > max_bytes:
++                raise RuntimeError("health endpoint response exceeded size cap")
++            return json.loads(result.decode("utf-8"))
++
++    def _fetch_config(self):
++        if not self.token or not self.server_url.startswith("https://"):
++            return
++        url = f"{self.server_url}/api/health_config.php?host={urllib.parse.quote(self.host_name)}"
++        try:
++            data = self._request(url)
++            checked = self._validate_server_config(data)
++            tmp = self.cache_path + ".tmp"
++            os.makedirs(os.path.dirname(os.path.abspath(self.cache_path)), exist_ok=True)
++            with open(tmp, "w", encoding="utf-8") as handle:
++                json.dump(data, handle, separators=(",", ":"))
++            os.replace(tmp, self.cache_path)
++            self._collector_config = checked
++            fetched = data.get("fetched_at")
++            self._server_time = dt.datetime.fromisoformat(fetched.replace("Z", "+00:00")) if fetched else None
++        except Exception:
++            logging.exception("Health config refresh failed; retaining last-known-good config")
++
++    def _options(self, name):
++        config = self._collector_config.get("collectors", {}).get(name)
++        if config is not None:
++            return config
++        return {"enabled": False, "interval_seconds": DEFAULT_INTERVALS[name],
++                "max_items": 64, "sources": [], "expected": []}
++
++    def _entity(self, kind, name=None, tags=None, host=None):
++        name = name or self.host_name
++        if kind != "host":
++            suffix_limit = 159 - len(self.host_name)
++            if suffix_limit < 12:
++                raise ValueError("Host name is too long to namespace component entities")
++            suffix = str(name)
++            if len(suffix) > suffix_limit:
++                digest = hashlib.sha256(suffix.encode("utf-8")).hexdigest()[:10]
++                suffix = f"{suffix[:suffix_limit - 11]}-{digest}"
++            name = f"{self.host_name}:{suffix}"
++        return {"kind": kind, "name": _limited_text(name, 160), "host": host or self.host_name,
++                "tags": {**self.tags, **self._safe_tags(tags or {})}}
++
++    @staticmethod
++    def _metric(code, value, sample_at, key, source="watcher-v2"):
++        sampled_at = sample_at.isoformat() if isinstance(sample_at, dt.datetime) else str(sample_at)
++        return {"metric": code, "value": value, "sampled_at": sampled_at,
++                "sample_key": key, "source": source}
++
++    def _sample(self, entity, metrics, now):
++        metrics = {code: value for code, value in metrics.items()
++                   if value is not None and (not isinstance(value, float) or _finite(value) is not None)}
++        if not metrics:
++            return None
++        return {"entity": entity, "metrics": [
++            self._metric(code, value, now, f"{now}:{code}")
++            for code, value in metrics.items()
++        ]}
++
++    def _inventory(self):
++        inv = {
++            "fqdn": _limited_text(socket.getfqdn(), 255),
++            "os_name": platform.system(), "os_version": platform.release(),
++            "os_build": platform.version(), "kernel": platform.release(),
++            "architecture": platform.machine(), "timezone_name": _now().astimezone().tzname(),
++            "boot_time": dt.datetime.fromtimestamp(psutil.boot_time(), dt.timezone.utc).isoformat()
++                if psutil is not None else None,
++            "agent_version": AGENT_VERSION, "config_version": self._collector_config.get("config_version"),
++        }
++        if psutil is not None:
++            inv["cpu_cores"] = psutil.cpu_count(logical=True)
++            inv["ram_total_bytes"] = int(psutil.virtual_memory().total)
++            inv["cpu_model"] = _limited_text(platform.processor(), 255)
++            addresses = []
++            macs = []
++            for items in psutil.net_if_addrs().values():
++                for address in items:
++                    if address.family == socket.AF_INET or address.family == socket.AF_INET6:
++                        addresses.append(address.address.split("%")[0])
++                    elif getattr(psutil, "AF_LINK", object()) == address.family and address.address:
++                        macs.append(address.address)
++            inv["ips"] = sorted(set(addresses))[:64]
++            inv["macs"] = sorted(set(macs))[:64]
++            inv["filesystems"] = [
++                {"mount": _limited_text(part.mountpoint, 255), "type": _limited_text(part.fstype, 80)}
++                for part in psutil.disk_partitions(all=False)[:128]
++            ]
++        return {key: value for key, value in inv.items() if value is not None}
++
++    def _collect_identity(self, now):
++        inventory = self._inventory()
++        reasons = {}
++        if os.name == "nt":
++            try:
++                import win32net
++                _name, domain, join_status = win32net.NetGetJoinInformation(None)
++                if join_status in (1, 3) and domain:
++                    inventory["domain_name"] = _limited_text(domain, 255)
++            except Exception:
++                logging.debug("Windows domain membership is unavailable", exc_info=True)
++                reasons["domain_name"] = "unavailable"
++            try:
++                import win32net
++                users, _total, _resume = win32net.NetUserEnum(None, 0, win32net.FILTER_NORMAL_ACCOUNT)
++                inventory["local_users"] = sorted({
++                    _limited_text(user.get("name", ""), 255) for user in users if user.get("name")
++                })[:1000]
++                inventory["local_user_count"] = int(_total)
++            except Exception:
++                logging.info("Windows local-account inventory is not permitted")
++                reasons["local_users"] = "permission_denied"
++            try:
++                import win32net
++                _total, members, _resume = win32net.NetLocalGroupGetMembers(None, "Administrators", 2)
++                inventory["privileged_group_members"] = sorted({
++                    _limited_text(member.get("domainandname", member.get("name", "")), 255)
++                    for member in members
++                })[:1000]
++            except Exception:
++                logging.info("Local administrator membership is not permitted")
++                reasons["privileged_group_members"] = "permission_denied"
++            software = self._windows_software_inventory()
++            if software is None:
++                reasons["installed_software"] = "unavailable"
++            else:
++                inventory["installed_software"] = software
++        else:
++            try:
++                inventory["local_users"] = sorted({entry.pw_name for entry in pwd.getpwall()})[:1000]
++                inventory["local_user_count"] = len(inventory["local_users"])
++            except PermissionError:
++                reasons["local_users"] = "permission_denied"
++            privileged = {}
++            for group_name in ("sudo", "wheel"):
++                try:
++                    group = grp.getgrnam(group_name)
++                    privileged[group_name] = sorted(set(group.gr_mem))[:1000]
++                except KeyError:
++                    continue
++                except PermissionError:
++                    logging.info("Privileged group membership is not permitted")
++                    reasons["privileged_group_members"] = "permission_denied"
++            inventory["privileged_group_members"] = [
++                f"{group}:{member}" for group, members in privileged.items() for member in members
++            ][:1000]
++            software = self._linux_software_inventory()
++            if software is None:
++                reasons["installed_software"] = "unavailable"
++            else:
++                inventory["installed_software"] = software
++        if reasons:
++            inventory["inventory_reasons"] = reasons
++        return [], inventory
++
++    @staticmethod
++    def _linux_software_inventory():
++        if not sys.platform.startswith("linux"):
++            return None
++        try:
++            code, output = _safe_command(["dpkg-query", "-W", "-f=${binary:Package}\\n"], timeout=8)
++            if code == 0:
++                return sorted({_limited_text(line.strip(), 255) for line in output.splitlines() if line.strip()})[:1000]
++        except (OSError, subprocess.TimeoutExpired):
++            pass
++        try:
++            code, output = _safe_command(["rpm", "-qa", "--qf", "%{NAME}\\n"], timeout=8)
++            if code == 0:
++                return sorted({_limited_text(line.strip(), 255) for line in output.splitlines() if line.strip()})[:1000]
++        except (OSError, subprocess.TimeoutExpired):
++            pass
++        return None
++
++    @staticmethod
++    def _windows_software_inventory():
++        if os.name != "nt":
++            return []
++        try:
++            import winreg
++            names = set()
++            roots = (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER)
++            paths = (
++                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
++                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
++            )
++            for root in roots:
++                for path in paths:
++                    try:
++                        key = winreg.OpenKey(root, path)
++                        with key:
++                            subkeys = min(winreg.QueryInfoKey(key)[0], 2000)
++                            for index in range(subkeys):
++                                try:
++                                    subkey_name = winreg.EnumKey(key, index)
++                                    subkey = winreg.OpenKey(key, subkey_name)
++                                    with subkey:
++                                        value, _ = winreg.QueryValueEx(subkey, "DisplayName")
++                                        if value:
++                                            names.add(_limited_text(value, 255))
++                                except OSError:
++                                    continue
++                    except OSError:
++                        continue
++            return sorted(names)[:1000]
++        except Exception:
++            logging.info("Installed-software inventory is not permitted", exc_info=True)
++            return None
++
++    def _collect_resources(self, now):
++        if psutil is None:
++            raise RuntimeError("psutil is not installed")
++        metrics = {"heartbeat_state": "up"}
++        cpu = psutil.cpu_percent(interval=None)
++        if self._cpu_primed:
++            metrics["cpu_usage"] = _finite(cpu)
++        vm = psutil.virtual_memory()
++        metrics["memory_usage"] = _finite(vm.percent)
++        if "memory_available_bytes" in self._metric_codes():
++            metrics["memory_available_bytes"] = int(vm.available)
++        swap = psutil.swap_memory()
++        metrics["swap_used_pct"] = _finite(swap.percent)
++        if hasattr(psutil, "cpu_times_percent"):
++            cpu_times = psutil.cpu_times_percent(interval=None)
++            for field, code in (("iowait", "cpu_iowait_pct"), ("steal", "cpu_steal_pct")):
++                value = getattr(cpu_times, field, None)
++                if value is not None:
++                    metrics[code] = _finite(value)
++        if hasattr(os, "getloadavg"):
++            load = os.getloadavg()[0]
++            metrics["load_per_core"] = _finite(load / max(1, psutil.cpu_count() or 1))
++        rows = [self._sample(self._entity("host"), metrics, now)]
++        return [row for row in rows if row], None
++
++    def _metric_codes(self):
++        return {
++            "heartbeat_state", "cpu_usage", "memory_usage", "memory_available_bytes",
++            "swap_used_pct", "cpu_iowait_pct", "cpu_steal_pct", "load_per_core",
++            "disk_usage", "disk_free_bytes", "network_state", "network_rx_bytes_rate",
++            "network_tx_bytes_rate", "network_errors_rate", "network_drops_rate",
++            "tcp_connections", "process_count", "process_zombies", "service_state",
++            "agent_queue_depth", "agent_oldest_queue_age", "agent_clock_skew",
++            "agent_cpu_pct", "agent_memory_bytes", "collector_state",
++            "time_sync_state", "firewall_state", "antivirus_state",
++            "selinux_state", "apparmor_state",
++        }
++
++    def _counter_rate(self, key, current, now):
++        previous = self._rates.get(key)
++        self._rates[key] = (current, now)
++        if previous is None:
++            return None
++        old, old_time = previous
++        elapsed = (now - old_time).total_seconds()
++        if elapsed <= 0 or current < old:
++            return None
++        return (current - old) / elapsed
++
++    def _collect_filesystems(self, now, max_items):
++        if psutil is None:
++            raise RuntimeError("psutil is not installed")
++        rows = []
++        partitions = psutil.disk_partitions(all=False)
++        complete = len(partitions) < max_items
++        reasons = {}
++        for part in partitions[:max_items]:
++            if part.fstype.lower() in PSEUDO_FILESYSTEMS:
++                continue
++            try:
++                usage = psutil.disk_usage(part.mountpoint)
++            except (PermissionError, OSError) as exc:
++                complete = False
++                reasons["filesystem"] = (
++                    "permission_denied" if isinstance(exc, PermissionError) else "unavailable"
++                )
++                continue
++            tags = {"mount": _limited_text(part.mountpoint, 160), "filesystem": _limited_text(part.fstype, 80)}
++            values = {"disk_usage": _finite(usage.percent), "disk_free_bytes": int(usage.free)}
++            rows.append(self._sample(self._entity("filesystem", part.mountpoint, tags),
++                                     values, now))
++        return [row for row in rows if row], {
++            "_inventory_complete": complete, "_inventory_reasons": reasons,
++        }
++
++    def _collect_network(self, now, max_items):
++        if psutil is None:
++            raise RuntimeError("psutil is not installed")
++        rows = []
++        reasons = {}
++        stats = psutil.net_if_stats()
++        counters = psutil.net_io_counters(pernic=True)
++        for name in sorted(counters)[:max_items]:
++            item = counters[name]
++            status = "up" if stats.get(name) and stats[name].isup else "down"
++            values = {"network_state": status}
++            for field, code in (
++                ("bytes_recv", "network_rx_bytes_rate"), ("bytes_sent", "network_tx_bytes_rate"),
++                ("errin", "network_errors_rate"), ("errout", "network_errors_rate"),
++                ("dropin", "network_drops_rate"), ("dropout", "network_drops_rate"),
++            ):
++                rate = self._counter_rate(f"net:{name}:{field}", int(getattr(item, field, 0)), now)
++                if rate is not None:
++                    values[code] = values.get(code, 0) + rate
++            rows.append(self._sample(self._entity("interface", name, {"interface": _limited_text(name, 120)}),
++                                     values, now))
++        try:
++            tcp = psutil.net_connections(kind="tcp")
++            rows.append(self._sample(self._entity("network", "tcp-connections"),
++                                     {"tcp_connections": len(tcp)}, now))
++        except (PermissionError, OSError):
++            logging.info("TCP connection state is not permitted")
++            reasons["tcp_connections"] = "permission_denied"
++        return [row for row in rows if row], {
++            "_inventory_complete": len(counters) < max_items, "_inventory_reasons": reasons,
++        }
++
++    def _linux_services(self, max_items):
++        if not sys.platform.startswith("linux"):
++            return None
++        result, output = _safe_command(
++            ["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--no-pager"],
++            timeout=8,
++        )
++        if result not in (0, 1):
++            raise RuntimeError("systemctl service inventory failed")
++        services = {}
++        lines = output.splitlines()
++        complete = len(lines) < max_items
++        for line in lines[:max_items]:
++            fields = line.split()
++            if len(fields) >= 4 and fields[0].endswith(".service"):
++                if fields[2] == "active":
++                    services[fields[0][:-8]] = "up"
++                elif fields[2] == "failed":
++                    services[fields[0][:-8]] = "down"
++        return services, complete
++
++    def _windows_services(self, max_items):
++        if os.name != "nt":
++            return None
++        if psutil is None or not hasattr(psutil, "win_service_iter"):
++            raise RuntimeError("Windows service API is unavailable")
++        result = {}
++        complete = True
++        for index, service in enumerate(psutil.win_service_iter()):
++            if index >= max_items:
++                complete = False
++                break
++            info = service.as_dict()
++            name = _limited_text(info.get("name"), 160)
++            status = info.get("status")
++            if name:
++                if status == "running":
++                    result[name] = "up"
++                elif status == "paused":
++                    result[name] = "degraded"
++                elif status not in {"stopped", "stop_pending"}:
++                    result[name] = "unknown"
++        return result, complete
++
++    def _collect_services(self, now, max_items, options):
++        inventory = self._linux_services(max_items) if sys.platform.startswith("linux") else self._windows_services(max_items)
++        if inventory is None:
++            raise RuntimeError("service inventory is not applicable on this operating system")
++        services, complete = inventory
++        rows = []
++        expected = options.get("expected", [])
++        if not isinstance(expected, list):
++            expected = []
++        for name in expected[:max_items]:
++            service_name = _limited_text(name, 160)
++            if service_name and service_name not in services:
++                services[service_name] = "down"
++        for name, state in sorted(services.items())[:max_items]:
++            rows.append(self._sample(
++                self._entity("service", name, {"service": _limited_text(name, 160)}),
++                {"service_state": state}, now,
++            ))
++        return [row for row in rows if row], {"_inventory_complete": complete}
++
++    def _collect_processes(self, now, max_items):
++        if psutil is None:
++            raise RuntimeError("psutil is not installed")
++        process_names = []
++        zombies = 0
++        count = 0
++        for proc in psutil.process_iter(attrs=["name", "status", "memory_info"]):
++            count += 1
++            try:
++                info = proc.info
++                if info.get("status") == psutil.STATUS_ZOMBIE:
++                    zombies += 1
++                process_names.append((int(info.get("memory_info").rss if info.get("memory_info") else 0),
++                                      _limited_text(info.get("name"), 120)))
++            except (psutil.AccessDenied, psutil.NoSuchProcess):
++                continue
++        process_names.sort(reverse=True)
++        rows = [self._sample(self._entity("host"), {
++            "process_count": count, "process_zombies": zombies,
++        }, now)]
++        inventory = {"top_process_names": [name for _, name in process_names[:min(max_items, 20)] if name]}
++        try:
++            listening = []
++            for connection in psutil.net_connections(kind="inet"):
++                if connection.status != psutil.CONN_LISTEN or not connection.laddr:
++                    continue
++                process_name = ""
++                if connection.pid:
++                    try:
++                        process_name = psutil.Process(connection.pid).name()
++                    except (psutil.AccessDenied, psutil.NoSuchProcess):
++                        process_name = "not_permitted"
++                listening.append(f"{connection.laddr.ip}:{connection.laddr.port} {process_name}"[:255])
++            inventory["listening_process_names"] = listening[:min(max_items, 50)]
++        except (psutil.AccessDenied, OSError):
++            logging.info("Listening socket ownership is not permitted")
++            inventory["inventory_reasons"] = {"listening_process_names": "permission_denied"}
++        return [row for row in rows if row], inventory
++
++    def _collect_security_posture(self, now, max_items):
++        values = {}
++        if sys.platform.startswith("linux"):
++            try:
++                code, output = _safe_command(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], timeout=4, output_limit=1024)
++                values["time_sync_state"] = "up" if code == 0 and output.strip().lower() == "yes" else "down"
++            except (OSError, subprocess.TimeoutExpired):
++                values["time_sync_state"] = "unknown"
++            if os.path.exists("/sys/module/apparmor/parameters/enabled"):
++                try:
++                    with open("/sys/module/apparmor/parameters/enabled", "r", encoding="ascii") as handle:
++                        values["apparmor_state"] = "up" if handle.read(8).strip().lower() == "y" else "down"
++                except PermissionError:
++                    values["apparmor_state"] = "unknown"
++            try:
++                code, output = _safe_command(["getenforce"], timeout=3, output_limit=1024)
++                values["selinux_state"] = "up" if code == 0 and output.strip().lower() == "enforcing" else "degraded"
++            except FileNotFoundError:
++                values["selinux_state"] = "not_applicable"
++            try:
++                code, output = _safe_command(["ufw", "status"], timeout=3, output_limit=1024)
++                values["firewall_state"] = "up" if code == 0 and "active" in output.lower() else "degraded"
++            except FileNotFoundError:
++                try:
++                    code, output = _safe_command(["firewall-cmd", "--state"], timeout=3, output_limit=1024)
++                    values["firewall_state"] = "up" if code == 0 and output.strip().lower() == "running" else "degraded"
++                except FileNotFoundError:
++                    values["firewall_state"] = "unknown"
++        elif os.name == "nt":
++            try:
++                import win32serviceutil
++                values["windows_time_service_state"] = _check_service("W32Time", win32serviceutil)
++                values["windows_eventlog_state"] = _check_service("EventLog", win32serviceutil)
++                values["windows_defender_state"] = _check_service("WinDefend", win32serviceutil)
++            except Exception:
++                values["windows_security_state"] = "unknown"
++            values["time_sync_state"] = values.pop("windows_time_service_state", "unknown")
++            values["antivirus_state"] = values.pop("windows_defender_state", "unknown")
++            try:
++                code, output = _safe_command(
++                    ["netsh", "advfirewall", "show", "allprofiles", "state"], timeout=5, output_limit=4096
++                )
++                values["firewall_state"] = "up" if code == 0 and "state on" in output.lower() else "degraded"
++            except (OSError, subprocess.TimeoutExpired):
++                values["firewall_state"] = "unknown"
++        else:
++            raise RuntimeError("security posture collector is not applicable")
++        row = self._sample(self._entity("host"), values, now)
++        return ([row] if row else []), {"security_posture": values}
++
++    def _collect_security_events(self, now, options, max_items):
++        if os.name != "nt":
++            counts = {}
++            file_offsets = {}
++            for source in (options.get("sources") or [])[:max_items]:
++                if source not in LOCAL_EVENT_SOURCES:
++                    continue
++                source_counts, file_offset = self._count_linux_security_log(source)
++                file_offsets[file_offset[0]] = file_offset[1]
++                event_names = {
++                    "auth": ("authentication_failed", "authentication_success", "sudo", "privilege_escalation"),
++                    "audit": ("audit_events",),
++                    "system": ("service_failure", "oom_kill"),
++                }.get(source, ())
++                for event in event_names:
++                    counts[f"{source}:{event}"] = source_counts.get(event, 0)
++            rows = [
++                self._sample(self._entity("security_event", event), {"security_event_count": count}, now)
++                for event, count in counts.items()
++            ]
++            return [row for row in rows if row], {
++                "security_event_counts": counts, "_file_offsets": file_offsets,
++            }
++        try:
++            import win32evtlog
++        except ImportError as exc:
++            raise RuntimeError("Windows event-log API is not installed") from exc
++        requested = options.get("sources") or []
++        rows = []
++        counts = {}
++        start = _now() - dt.timedelta(hours=1)
++        limited = False
++        bookmarks = {}
++        for channel in requested[:max_items]:
++            if channel not in WINDOWS_EVENT_IDS:
++                continue
++            for event_id in WINDOWS_EVENT_IDS[channel]:
++                counts[f"{channel}:{event_id}"] = 0
++            with self._db() as db:
++                previous = db.execute(
++                    "SELECT record_number FROM event_bookmark WHERE source=?", (channel,)
++                ).fetchone()
++            last_record = int(previous[0]) if previous else 0
++            handle = win32evtlog.OpenEventLog(None, channel)
++            try:
++                oldest = int(win32evtlog.GetOldestEventLogRecord(handle))
++                record_count = int(win32evtlog.GetNumberOfEventLogRecords(handle))
++                latest = oldest + record_count - 1
++                if last_record == 0:
++                    flags = win32evtlog.EVENTLOG_BACKWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
++                    events = win32evtlog.ReadEventLog(handle, flags, 0) or []
++                    events = events[:MAX_EVENT_RECORDS]
++                    limited = limited or len(events) >= MAX_EVENT_RECORDS
++                    current_record = last_record
++                    for event in events:
++                        record_number = int(event.RecordNumber)
++                        current_record = max(current_record, record_number)
++                        event_id = event.EventID & 0xFFFF
++                        event_time = event.TimeGenerated.Format("%Y-%m-%dT%H:%M:%S")
++                        generated = dt.datetime.strptime(event_time, "%Y-%m-%dT%H:%M:%S").replace(
++                            tzinfo=dt.datetime.now().astimezone().tzinfo
++                        )
++                        if generated.astimezone(dt.timezone.utc) >= start and event_id in WINDOWS_EVENT_IDS[channel]:
++                            counts[f"{channel}:{event_id}"] += 1
++                else:
++                    if last_record < oldest - 1 or last_record > latest:
++                        last_record = oldest - 1
++                        limited = True
++                    current_record = last_record
++                    while current_record < MAX_EVENT_RECORDS + last_record:
++                        flags = (win32evtlog.EVENTLOG_SEEK_READ | win32evtlog.EVENTLOG_FORWARDS_READ
++                                 if current_record == last_record
++                                 else win32evtlog.EVENTLOG_SEQUENTIAL_READ | win32evtlog.EVENTLOG_FORWARDS_READ)
++                        events = win32evtlog.ReadEventLog(
++                            handle, flags, current_record + 1 if current_record == last_record else 0
++                        ) or []
++                        if not events:
++                            break
++                        remaining = MAX_EVENT_RECORDS - (current_record - last_record)
++                        for event in events[:remaining]:
++                            record_number = int(event.RecordNumber)
++                            if record_number <= current_record:
++                                continue
++                            current_record = record_number
++                            event_id = event.EventID & 0xFFFF
++                            if event_id in WINDOWS_EVENT_IDS[channel]:
++                                counts[f"{channel}:{event_id}"] += 1
++                        if len(events) > remaining:
++                            limited = True
++                            break
++                    if current_record - last_record >= MAX_EVENT_RECORDS:
++                        limited = True
++                bookmarks[channel] = current_record
++            finally:
++                win32evtlog.CloseEventLog(handle)
++        rows = [
++            self._sample(self._entity("security_event", event), {"security_event_count": count}, now)
++            for event, count in counts.items()
++        ]
++        extra = {"security_event_counts": counts}
++        extra["_event_bookmarks"] = bookmarks
++        if limited:
++            extra["security_events_reason"] = "bounded_event_batch_may_be_incomplete"
++        return [row for row in rows if row], extra
++
++    def _count_linux_security_log(self, source):
++        counts = {}
++        pattern_counts = {
++            "auth": {
++                "authentication_failed": re.compile(r"failed password|authentication failure", re.I),
++                "authentication_success": re.compile(r"accepted (password|publickey)", re.I),
++                "sudo": re.compile(r"\bsudo:", re.I),
++                "privilege_escalation": re.compile(r"\bsu:", re.I),
++            },
++            "audit": {
++                "audit_events": re.compile(r"type=(USER_AUTH|USER_LOGIN|USER_CMD|ANOM_ABEND)", re.I),
++            },
++            "system": {
++                "service_failure": re.compile(r"failed to start|failed with result", re.I),
++                "oom_kill": re.compile(r"out of memory|oom-kill", re.I),
++            },
++        }.get(source, {})
++        paths = LOCAL_LOG_SOURCES.get(source, ())
++        if not paths:
++            raise FileNotFoundError(f"no configured log path exists for source '{source}'")
++        path = next((candidate for candidate in paths if os.path.isfile(candidate)), None)
++        if path is None:
++            raise FileNotFoundError(f"no configured log file is available for source '{source}'")
++        try:
++            with self._db() as db:
++                previous = db.execute("SELECT offset FROM file_offset WHERE path=?", (path,)).fetchone()
++                offset = int(previous[0]) if previous else 0
++                size = os.path.getsize(path)
++                if offset > size:
++                    offset = 0
++                with open(path, "rb") as handle:
++                    handle.seek(offset)
++                    raw = handle.read(MAX_OUTPUT_BYTES)
++                    new_offset = handle.tell()
++            text = raw.decode("utf-8", errors="replace")
++            for line in text.splitlines()[-10000:]:
++                for event_name, pattern in pattern_counts.items():
++                    if pattern.search(line):
++                        counts[event_name] = counts.get(event_name, 0) + 1
++        except (PermissionError, OSError) as exc:
++            raise PermissionError(f"configured security log source '{source}' is not readable") from exc
++        return counts, (path, new_offset)
++
++    def _collect_agent_health(self, now):
++        with self._db() as db:
++            count, oldest = db.execute("SELECT COUNT(*),MIN(queued_at) FROM queue").fetchone()
++        oldest_age = None
++        if oldest:
++            oldest_age = max(0, (now - dt.datetime.fromisoformat(oldest)).total_seconds())
++        values = {"agent_queue_depth": int(count)}
++        if oldest_age is not None:
++            values["agent_oldest_queue_age"] = oldest_age
++        if self._server_time:
++            values["agent_clock_skew"] = abs((now - self._server_time).total_seconds())
++        if psutil is not None:
++            try:
++                process = psutil.Process(os.getpid())
++                values["agent_cpu_pct"] = _finite(process.cpu_percent(interval=None))
++                values["agent_memory_bytes"] = int(process.memory_info().rss)
++            except (psutil.AccessDenied, psutil.NoSuchProcess):
++                logging.info("Agent resource self-measurement is not permitted")
++        return [self._sample(self._entity("host"), values, now)], None
++
++    @staticmethod
++    def _unsupported_log_collector(_options):
++        raise NotImplementedError("normalized log freshness collection is not implemented")
++
++    def _run_collectors(self):
++        now = _now()
++        samples = []
++        inventory = {}
++        retire = []
++        entity_snapshots = {}
++        file_offsets = {}
++        event_bookmarks = {}
++        methods = {
++            "identity": lambda options: self._collect_identity(now),
++            "resources": lambda options: self._collect_resources(now),
++            "filesystems": lambda options: self._collect_filesystems(now, options["max_items"]),
++            "network": lambda options: self._collect_network(now, options["max_items"]),
++            "services": lambda options: self._collect_services(now, options["max_items"], options),
++            "processes": lambda options: self._collect_processes(now, options["max_items"]),
++            "security_posture": lambda options: self._collect_security_posture(now, options["max_items"]),
++            "security_events": lambda options: self._collect_security_events(now, options, options["max_items"]),
++            "agent_health": lambda options: self._collect_agent_health(now),
++            "logs": self._unsupported_log_collector,
++        }
++        failures = {}
++        for name in ALLOWED_COLLECTORS:
++            options = self._options(name)
++            if not options["enabled"]:
++                continue
++            if now.timestamp() - self._last_run.get(name, 0) < options["interval_seconds"]:
++                continue
++            started = time.monotonic()
++            try:
++                collected, extra = methods[name](options)
++                samples.extend(collected or [])
++                partial_reasons = {}
++                if extra:
++                    complete = extra.pop("_inventory_complete", True)
++                    partial_reasons.update(extra.pop("_inventory_reasons", {}))
++                    file_offsets.update(extra.pop("_file_offsets", {}))
++                    event_bookmarks.update(extra.pop("_event_bookmarks", {}))
++                    if partial_reasons:
++                        existing_reasons = extra.setdefault("inventory_reasons", {})
++                        if isinstance(existing_reasons, dict):
++                            existing_reasons.update(partial_reasons)
++                    status = "degraded" if extra.get("inventory_reasons") else "up"
++                    inventory.update(extra)
++                else:
++                    complete = True
++                    status = "up"
++                if name in {"filesystems", "network", "services"}:
++                    tracked_kind = {
++                        "filesystems": "filesystem", "network": "interface", "services": "service",
++                    }[name]
++                    reported = {
++                        (row["entity"]["kind"], row["entity"]["name"], row["entity"]["host"])
++                        for row in (collected or [])
++                        if row and row.get("entity", {}).get("kind") == tracked_kind
++                    }
++                    with self._db() as db:
++                        previous = set(db.execute(
++                            "SELECT kind,name,host FROM entity_inventory WHERE collector=?", (name,)
++                        ).fetchall())
++                    missing = previous - reported
++                    if complete and len(reported) < options["max_items"]:
++                        remaining_capacity = max(0, MAX_RETIRE_BATCH - len(retire))
++                        to_retire = sorted(missing)[:remaining_capacity]
++                        retired_keys = set(to_retire)
++                        retire.extend(
++                            {"kind": kind, "name": entity_name, "host": host}
++                            for kind, entity_name, host in to_retire
++                        )
++                        entity_snapshots[name] = reported | (missing - retired_keys)
++                    else:
++                        entity_snapshots[name] = previous | reported
++                self._last_run[name] = now.timestamp()
++                logging.debug("health collector %s completed in %.3fs", name, time.monotonic() - started)
++            except Exception as exc:
++                logging.warning("health collector %s failed: %s", name, exc)
++                message = str(exc).lower()
++                if isinstance(exc, NotImplementedError):
++                    status, reason = "not_applicable", "unsupported"
++                elif isinstance(exc, (PermissionError, getattr(psutil, "AccessDenied", PermissionError))):
++                    status, reason = "down", "permission_denied"
++                elif isinstance(exc, subprocess.TimeoutExpired):
++                    status, reason = "down", "timeout"
++                elif "not applicable" in message or "not available" in message:
++                    status, reason = "not_applicable", "unsupported"
++                elif isinstance(exc, (FileNotFoundError, ImportError)):
++                    status, reason = "down", "unavailable"
++                else:
++                    status, reason = "down", "collector_error"
++                failures[name] = reason
++                self._last_run[name] = now.timestamp()
++            status_row = self._sample(
++                self._entity("collector", name, {"collector": name}),
++                {"collector_state": status}, now,
++            )
++            if status_row:
++                samples.append(status_row)
++        if failures:
++            inventory["collector_failures"] = failures
++        return samples, inventory, retire, entity_snapshots, file_offsets, event_bookmarks
++
++    def _next_payload(self):
++        with self._db() as db:
++            row = db.execute("SELECT sequence,payload,byte_count FROM queue ORDER BY sequence LIMIT 1").fetchone()
++        return row
++
++    def _enqueue(self, samples, inventory, retire, entity_snapshots, file_offsets, event_bookmarks):
++        now = _now()
++        payload = {
++            "schema_version": SCHEMA_VERSION, "host": {"name": self.host_name, "tags": self.tags},
++            "agent_version": AGENT_VERSION, "config_version": self._collector_config.get("config_version"),
++            "sender_time": now.isoformat(), "samples": samples, "retire": retire,
++        }
++        if inventory:
++            # Inventory remains bounded to explicit fields and never contains file contents.
++            allowed = {
++                "fqdn","ips","macs","os_name","os_version","os_build","kernel","architecture",
++                "virtualization","cpu_model","cpu_cores","ram_total_bytes","filesystems","timezone_name",
++                "boot_time","domain_name","agent_version","config_version","top_process_names",
++                "listening_process_names","local_users","privileged_group_members",
++                "installed_software","security_changes","security_posture","security_event_counts",
++                "security_events_reason","log_sources_reason","collector_failures","inventory_reasons",
++                "local_user_count",
++            }
++            payload["inventory"] = {key: value for key, value in inventory.items() if key in allowed}
++        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
++        if len(encoded) > MAX_BATCH_BYTES:
++            raise RuntimeError("health batch exceeds size cap")
++        with self._db() as db:
++            current = db.execute("SELECT COALESCE(SUM(byte_count),0) FROM queue").fetchone()[0]
++            if current + len(encoded) > MAX_QUEUE_BYTES:
++                raise RuntimeError("durable health queue reached its configured size cap")
++            db.execute("INSERT INTO queue(payload,byte_count,queued_at) VALUES(?,?,?)",
++                       (encoded, len(encoded), now.isoformat()))
++            for collector, snapshot in entity_snapshots.items():
++                db.execute("DELETE FROM entity_inventory WHERE collector=?", (collector,))
++                db.executemany(
++                    "INSERT INTO entity_inventory(collector,kind,name,host) VALUES(?,?,?,?)",
++                    [(collector, kind, name, host) for kind, name, host in sorted(snapshot)],
++                )
++            db.executemany(
++                """INSERT INTO file_offset(path,offset) VALUES(?,?)
++                   ON CONFLICT(path) DO UPDATE SET offset=excluded.offset""",
++                sorted(file_offsets.items()),
++            )
++            db.executemany(
++                """INSERT INTO event_bookmark(source,record_number) VALUES(?,?)
++                   ON CONFLICT(source) DO UPDATE SET record_number=excluded.record_number""",
++                sorted(event_bookmarks.items()),
++            )
++
++    def _send_pending(self):
++        if not self.server_url.startswith("https://") or not self.token:
++            return
++        while True:
++            row = self._next_payload()
++            if not row:
++                return
++            sequence, raw, _byte_count = row
++            body = json.loads(raw.decode("utf-8"))
++            body["sequence"] = int(sequence)
++            url = f"{self.server_url}/api/health_ingest.php"
++            try:
++                response = self._request(url, method="POST", body=body)
++                if response.get("ok") is not True:
++                    raise RuntimeError("health ingest did not confirm acceptance")
++                with self._db() as db:
++                    db.execute("DELETE FROM queue WHERE sequence=?", (sequence,))
++            except urllib.error.HTTPError as exc:
++                if exc.code == 409:
++                    with self._db() as db:
++                        db.execute("DELETE FROM queue WHERE sequence=?", (sequence,))
++                    continue
++                logging.warning("Health batch delivery failed with HTTP %s", exc.code)
++                return
++            except Exception:
++                logging.exception("Health batch delivery failed; retaining durable queue")
++                return
++
++    def tick(self):
++        if not self.server_url or not self.token:
++            return
++        if not self.server_url.startswith("https://"):
++            logging.error("Health agent requires an https:// server_url; refusing plaintext")
++            return
++        if time.monotonic() - self._last_config_fetch >= 300:
++            self._fetch_config()
++            self._last_config_fetch = time.monotonic()
++        try:
++            samples, inventory, retire, entity_snapshots, file_offsets, event_bookmarks = self._run_collectors()
++            if samples or inventory or retire:
++                self._enqueue(samples, inventory, retire, entity_snapshots, file_offsets, event_bookmarks)
++            self._send_pending()
++        except Exception:
++            logging.exception("Health-agent cycle failed; existing queued batches are retained")
++
++
++def _check_service(name, win32serviceutil):
++    try:
++        status = win32serviceutil.QueryServiceStatus(name)
++        return "up" if status[1] == 4 else "down"
++    except Exception:
++        return "unknown"
+--- a/watcher/watcher.py
++++ b/watcher/watcher.py
+@@ -20,6 +20,7 @@
+ from queue import Queue
+ from urllib.request import urlopen
+ import re
++from health_agent import HealthAgent
+ 
+ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+ 
+@@ -92,6 +93,7 @@
+     def connect(self):
+         logging.debug(f"Attempting to connect to {self.ADDR}")
+         while True:
++            sock = None
+             try:
+                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+@@ -101,15 +103,10 @@
+                 if TLS_ENABLED:
+                     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+-                    if os.path.exists(TLS_SERVER_CERT):
+-                        ctx.load_verify_locations(TLS_SERVER_CERT)
+-                        ctx.verify_mode = ssl.CERT_REQUIRED
+-                    else:
+-                        # Certificate file not found — warn and skip verification.
+-                        # Copy server.crt from /etc/opensiem/certs/ on the OpenSIEM server.
+-                        logging.warning(f"[TLS] Server cert not found at {TLS_SERVER_CERT} — skipping verification")
+-                        ctx.check_hostname = False
+-                        ctx.verify_mode = ssl.CERT_NONE
++                    if not os.path.isfile(TLS_SERVER_CERT):
++                        raise FileNotFoundError(f"Trusted server certificate not found: {TLS_SERVER_CERT}")
++                    ctx.load_verify_locations(TLS_SERVER_CERT)
++                    ctx.verify_mode = ssl.CERT_REQUIRED
+                     sock = ctx.wrap_socket(sock, server_hostname=SERVER)
+                     logging.info(f"[TLS] Encrypted connection established to {self.ADDR}")
+ 
+@@ -121,9 +118,13 @@
+                 return
+ 
+             except ssl.SSLError as e:
++                if sock:
++                    sock.close()
+                 logging.error(f"[TLS] Handshake failed: {e} — is TLS_ENABLED correct on both server and watcher?")
+                 time.sleep(5)
+             except Exception as e:
++                if sock:
++                    sock.close()
+                 logging.warning(f"Connect failed: {e}, retrying in 5s")
+                 time.sleep(5)
+ 
+@@ -357,6 +358,7 @@
+ def send_stats_periodically():
+     """Send system stats every 10 seconds"""
+     logging.info("Starting stats periodic sender")
++    health_agent = HealthAgent()
+     while True:
+         try:
+             logging.debug("Starting stats collection cycle")
+@@ -366,6 +368,7 @@
+                 logging.info("Stats sent successfully")
+             else:
+                 logging.warning("Failed to send stats")
++            health_agent.tick()
+         except Exception as e:
+             logging.error(f"Error in stats gathering/sending: {e}", exc_info=True)
+         logging.debug("Sleeping for 10 seconds before next stats send")
+--- a/watcher/watcher_windows.py
++++ b/watcher/watcher_windows.py
+@@ -21,6 +21,7 @@
+ import xml.etree.ElementTree as ET
+ from queue import Queue, Full
+ from datetime import datetime
++from health_agent import HealthAgent
+ 
+ # =============================================================================
+ # ADMINISTRATOR CONFIGURATION — edit this section before deploying
+@@ -123,7 +124,7 @@
+ 
+ # Set to True if the OpenSIEM server has TLS enabled in opensiem.conf.
+ # Must match the server — a mismatch causes the connection to be rejected.
+-TLS_ENABLED = False
++TLS_ENABLED = True
+ 
+ # Path to the server certificate file copied from /etc/opensiem/certs/server.crt
+ # on the OpenSIEM server. Only used when TLS_ENABLED = True.
+@@ -225,6 +226,7 @@
+     def connect(self):
+         logging.info(f"Connecting to OpenSIEM server {self._addr} ...")
+         while True:
++            sock = None
+             try:
+                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+@@ -234,15 +236,10 @@
+                 if TLS_ENABLED:
+                     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+-                    if os.path.exists(TLS_SERVER_CERT):
+-                        ctx.load_verify_locations(TLS_SERVER_CERT)
+-                        ctx.verify_mode = ssl.CERT_REQUIRED
+-                    else:
+-                        # Certificate file not found — warn and skip verification.
+-                        # Copy server.crt from /etc/opensiem/certs/ on the OpenSIEM server.
+-                        logging.warning(f"[TLS] Server cert not found at {TLS_SERVER_CERT} — skipping verification")
+-                        ctx.check_hostname = False
+-                        ctx.verify_mode = ssl.CERT_NONE
++                    if not os.path.isfile(TLS_SERVER_CERT):
++                        raise FileNotFoundError(f"Trusted server certificate not found: {TLS_SERVER_CERT}")
++                    ctx.load_verify_locations(TLS_SERVER_CERT)
++                    ctx.verify_mode = ssl.CERT_REQUIRED
+                     sock = ctx.wrap_socket(sock, server_hostname=SERVER)
+                     logging.info(f"[TLS] Encrypted connection established to {self._addr}")
+ 
+@@ -253,9 +250,13 @@
+                 return
+ 
+             except ssl.SSLError as e:
++                if sock:
++                    sock.close()
+                 logging.error(f"[TLS] Handshake failed: {e} — check TLS_ENABLED matches server setting")
+                 time.sleep(5)
+             except Exception as e:
++                if sock:
++                    sock.close()
+                 logging.warning(f"Connection failed: {e} — retrying in 5 s")
+                 time.sleep(5)
+ 
+@@ -377,10 +378,12 @@
+ 
+ def stats_loop():
+     logging.info("Stats sender started")
++    health_agent = HealthAgent()
+     while True:
+         try:
+             xml = gather_system_stats()
+             send_system_stats(xml)
++            health_agent.tick()
+         except Exception as e:
+             logging.error(f"Stats error: {e}")
+         time.sleep(STATS_INTERVAL)
+--- /dev/null
++++ b/docs/operational-health-operations.md
+@@ -0,0 +1,125 @@
++# Operational Health: collector operations
++
++## Collection policy
++
++The watcher reports normalized health samples and bounded inventory metadata.
++It does not execute server-supplied code, upload arbitrary files, or collect
++command lines, process environments, credentials, or file contents. Suspicious
++activity is limited to configured operating-system event sources and normalized
++event/change fields. Event records should be reduced to counts and approved
++fields before transmission.
++
++The requested collection cadence is:
++
++| Class | Cadence | Examples |
++| --- | --- | --- |
++| Fast | 30–60 seconds | CPU, memory, disk capacity, agent queue and heartbeat |
++| Medium | 5 minutes | Services, network interface health, log/collector status |
++| Slow | 1 hour | Host identity, hardware and software inventory, security posture changes |
++
++These are configuration defaults, not a promise that every operating-system
++field is available. The UI must report permission errors and unsupported
++collectors as unknown or not applicable with a reason; it must not substitute
++zero.
++
++The current overlay reports normalized collector states and bounded failure
++categories (`unsupported`, `permission_denied`, `timeout`, `unavailable`, or
++`collector_error`). It does not yet collect gateway/DNS reachability, update and
++reboot status, scheduled jobs, SMART/RAID health, or disk I/O latency/IOPS.
++Those metrics must remain unknown/not evaluated until a supported collector is
++implemented. The normalized `logs` collector is disabled and reports
++unsupported if explicitly enabled; log freshness continues to come from the
++existing watcher and `report_hourly` path. Windows security events are reduced
++to allowlisted event counts, not raw event records.
++
++## Privileges by collector
++
++### Linux
++
++Run the watcher as a dedicated unprivileged service account. `/proc`, `/sys`,
++`psutil`, filesystem capacity, hostname, and most interface counters are
++normally readable without root. Query service state using fixed `systemctl`
++arguments and a timeout. Do not grant general sudo access.
++
++SMART, RAID, ZFS, privileged-account membership, and some security-posture
++checks may require elevated access or group membership. Keep these collectors
++disabled until an administrator explicitly grants the narrow required
++permission. Do not run broad `sudo`, shell scripts, or arbitrary commands from
++configuration.
++
++### Windows
++
++Run as the agreed dedicated least-privilege service account, not LocalSystem.
++Grant Event Log Readers for the explicitly configured channels. Service
++inventory and performance counters should run without administrator rights
++where supported. If an optional collector needs elevation, report it as not
++permitted until a narrowly scoped grant is approved. Never elevate the whole
++watcher just to collect one optional field.
++
++## Inventory and privacy
++
++The approved scope includes usernames, privileged-group membership,
++local-account counts, top process names, names owning listening ports, and
++installed-software inventory. These fields are sensitive: restrict access to
++the report/API and token scopes to administrators, retain only the configured
++history, and avoid using identity strings as high-cardinality metric labels.
++Prefer storing membership/software changes as bounded inventory snapshots or
++change records instead of repeating full lists in every sample.
++
++No arbitrary file scan is enabled. Log and event-log collectors use an explicit
++server-managed allowlist of source paths/channels, event IDs, fields, and
++retention rules. A collector may emit event counts, status, timestamps, and
++approved normalized fields; it must not send file contents or unfiltered
++security event payloads.
++
++## Agent security and availability
++
++- Configuration is data only: validated allowlisted collector IDs, intervals,
++  limits, and source selections. Agents keep a last-known-good local copy.
++- Software self-update is not enabled. Deploy watcher releases through the
++  administrator-managed process until a signed distribution endpoint, pinned
++  verification key, rollback policy, and staged rollout are approved.
++- Send samples only over verified TLS using a per-host token. Never fall back
++  to plaintext when TLS validation fails.
++- The normalized health endpoint always uses verified HTTPS. The legacy
++  watcher log-forwarding socket is a separate TLS channel; this overlay enables
++  certificate verification on both platforms and fails closed if the trusted
++  certificate is missing. The certificate must identify the configured server
++  name (or IP) in its subject alternative names.
++- Legacy XML statistics still travel separately over plaintext TCP port 51780
++  in this overlay. They contain basic resource and service statistics, not the
++  new sensitive inventory, but are not protected by the health endpoint's TLS.
++  Firewall this port to trusted watcher networks; TLS wrapping or replacing
++  this compatibility channel remains a deployment prerequisite if that
++  network is not trusted.
++- Bound batch size, response size, output size, collector duration, process and
++  interface counts, and the persistent offline queue. Use monotonically
++  increasing sequence numbers and idempotent server-side ingestion.
++- Create the Linux queue directory owned by the watcher service account with
++  mode `0700`; the agent sets the database file to `0600`. Protect the
++  corresponding Windows `ProgramData\OpenSIEM` directory with an ACL that
++  grants access only to the service account and administrators.
++- Collector failures are independent: one failed or unauthorized collector
++  must not stop heartbeat, logs, or other collectors.
++- Track measured CPU and memory overhead. The target is below 1% CPU and about
++  100 MiB RAM; report measurements rather than claiming the target without
++  testing on representative Linux and Windows hosts.
++
++## Deployment checklist
++
++1. Review the proposed migration and API changes, then test them on a database
++   copy before applying them to production.
++2. Create one scoped ingest token per host. Tokens bind to the first accepted
++   host identity, so sequence numbers remain unambiguous. Store
++   the token in an OS-protected file and configure the endpoint's trusted TLS
++   certificate.
++3. Configure the allowed collectors and expected services/jobs. Confirm the
++   report says unknown when a required source is missing or stale.
++4. Test no-permission, unsupported-platform, offline-queue, duplicate-sequence,
++   clock-skew, and hostile-label cases before broad rollout.
++5. Roll out to a small canary fleet, measure resource use and queue growth,
++   then expand gradually.
++6. Review sensitive-field access and retention with the platform owner.
++
++The health report is operational evidence, not a real-time safety net. Keep
++existing alerting and monitoring enabled.
+--- /dev/null
++++ b/tests/test_health_overlay.py
+@@ -0,0 +1,126 @@
++import json
++import os
++import tempfile
++import unittest
++import sys
++from pathlib import Path
++
++overlay = Path(__file__).resolve().parents[1] / "overlay"
++sys.path.insert(0, str(overlay / "watcher"))
++sys.path.insert(1, str(overlay))
++import health_agent
++from health_agent import HealthAgent
++from health_engine import advance_state, classify_sample
++
++
++class HealthOverlayTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        root = Path(self.temp.name)
++        config = root / "agent.json"
++        config.write_text(json.dumps({"host_name": "test-host"}), encoding="utf-8")
++        os.chmod(config, 0o600)
++        self.agent = HealthAgent(
++            config_path=str(config),
++            cache_path=str(root / "cache.json"),
++            queue_path=str(root / "queue.sqlite"),
++        )
++
++    def tearDown(self):
++        self.temp.cleanup()
++
++    def test_synthetic_fleet_keeps_unreported_entities_out_of_healthy(self):
++        fleet = {
++            index: {"expected": True, "applicable": True, "state": "unknown"}
++            for index in range(100)
++        }
++        for index in range(96):
++            fleet[index]["state"] = classify_sample("state", "state", None, None, value_text="up")
++
++        vanished = fleet[97]
++        vanished["expected"] = False
++
++        flapping = fleet[98]
++        state = "healthy"
++        candidate_state = None
++        candidate_n = recovery_n = 0
++        for value in ("down", "up", "down", "up", "down", "down", "down"):
++            candidate = classify_sample("state", "state", None, None, value_text=value)
++            state, candidate_state, candidate_n, recovery_n, _ = advance_state(
++                state, candidate, candidate_state, candidate_n, recovery_n
++            )
++        self.assertEqual(state, "down")
++        for _ in range(4):
++            candidate = classify_sample("state", "state", None, None, value_text="up")
++            state, candidate_state, candidate_n, recovery_n, _ = advance_state(
++                state, candidate, candidate_state, candidate_n, recovery_n
++            )
++            self.assertEqual(state, "down")
++        candidate = classify_sample("state", "state", None, None, value_text="up")
++        state, candidate_state, candidate_n, recovery_n, _ = advance_state(
++            state, candidate, candidate_state, candidate_n, recovery_n
++        )
++        flapping["state"] = state
++
++        expected = [entity for entity in fleet.values() if entity["expected"]]
++        counts = {}
++        for entity in expected:
++            counts[entity["state"]] = counts.get(entity["state"], 0) + 1
++
++        self.assertEqual(len(fleet), 100)
++        self.assertEqual(counts["healthy"], 97)
++        self.assertEqual(counts["unknown"], 2)
++        self.assertNotEqual(fleet[96]["state"], "healthy")
++        self.assertNotEqual(fleet[99]["state"], "healthy")
++        self.assertNotIn(vanished, expected)
++
++    def test_not_applicable_state_is_preserved(self):
++        self.assertEqual(
++            classify_sample("state", "state", None, None, value_text="not_applicable"),
++            "not_applicable",
++        )
++        self.assertEqual(
++            advance_state("healthy", "not_applicable"),
++            ("not_applicable", None, 0, 0, True),
++        )
++
++    def test_removed_services_are_queued_for_retirement(self):
++        self.agent._collector_config = {
++            "config_version": "test",
++            "collectors": {"services": {"enabled": True, "interval_seconds": 300,
++                                        "max_items": 64, "sources": [], "expected": []}},
++        }
++        self.agent._linux_services = lambda _limit: ({"old-service": "up"}, True)
++        first = self.agent._run_collectors()
++        self.agent._enqueue(*first)
++
++        self.agent._last_run["services"] = 0
++        self.agent._linux_services = lambda _limit: ({}, True)
++        second = self.agent._run_collectors()
++        self.assertEqual(second[2], [{"kind": "service", "name": "test-host:old-service",
++                                      "host": "test-host"}])
++        self.agent._enqueue(*second)
++        with self.agent._db() as db:
++            remaining = db.execute("SELECT count(*) FROM entity_inventory").fetchone()[0]
++        self.assertEqual(remaining, 0)
++
++    def test_log_offsets_commit_only_with_queued_batch(self):
++        path = Path(self.temp.name) / "auth.log"
++        path.write_text("Failed password for demo from 192.0.2.1\n", encoding="utf-8")
++        original_sources = health_agent.LOCAL_LOG_SOURCES
++        health_agent.LOCAL_LOG_SOURCES = {"auth": (str(path),)}
++        try:
++            counts, (log_path, offset) = self.agent._count_linux_security_log("auth")
++        finally:
++            health_agent.LOCAL_LOG_SOURCES = original_sources
++        self.assertEqual(counts["authentication_failed"], 1)
++        with self.agent._db() as db:
++            self.assertIsNone(db.execute("SELECT offset FROM file_offset WHERE path=?", (log_path,)).fetchone())
++        self.agent._enqueue([], {}, [], {}, {log_path: offset}, {})
++        with self.agent._db() as db:
++            stored = db.execute("SELECT offset FROM file_offset WHERE path=?", (log_path,)).fetchone()
++        self.assertEqual(stored[0], offset)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenSIEM | Operational Health</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root { --surface:#0f1521; --line:#283248; --ink:#e0e8f3; --muted:#a8b4c6; --good:#91d59b; --warn:#ffd078; --bad:#ff9292; --unknown:#c0c8d4; --blue:#84baff; }
+    .toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:9px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); }
+    .toolbar select,.toolbar input,.toolbar button { background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px 10px; }
+    .toolbar button { cursor:pointer; }
+    .toolbar .spacer { flex:1; }
+    .page { max-width:1440px; margin:18px auto 44px; padding:0 16px; }
+    .head { margin-bottom:18px; border-bottom:2px solid #2a5a8c; padding-bottom:12px; }
+    .head h1 { margin:3px 0 6px; }
+    .muted,.note { color:var(--muted); font-size:12px; line-height:1.55; }
+    .verdict { color:var(--ink); font-size:20px; font-weight:700; margin:12px 0; }
+    h2 { font-size:15px; text-transform:uppercase; letter-spacing:.05em; margin:22px 0 9px; }
+    h3 { font-size:14px; margin:5px 0; }
+    .tiles { display:grid; grid-template-columns:repeat(5,minmax(120px,1fr)); gap:10px; }
+    .tile { text-align:left; color:var(--ink); background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:12px; cursor:pointer; }
+    .tile strong { display:block; font-size:24px; }
+    .tile small { display:block; margin-top:4px; color:var(--muted); }
+    .tile.healthy strong { color:var(--good); } .tile.degraded strong { color:var(--warn); }
+    .tile.down strong { color:var(--bad); } .tile.unknown strong,.tile.not_applicable strong { color:var(--unknown); }
+    .facts,.two { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
+    .facts { grid-template-columns:repeat(5,minmax(0,1fr)); }
+    .fact,.panel,.host-card { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
+    .fact strong { display:block; font-size:18px; margin-top:4px; }
+    .group-bars { display:grid; gap:7px; margin-top:10px; }
+    .group-row { display:grid; grid-template-columns:minmax(110px,220px) 1fr minmax(100px,160px); gap:8px; align-items:center; font-size:12px; }
+    .stack { display:flex; height:18px; overflow:hidden; border-radius:4px; background:#263144; }
+    .stack button { min-width:2px; padding:0; border:0; cursor:pointer; }
+    .stack .healthy { background:#327744; } .stack .degraded { background:#a87919; }
+    .stack .down { background:#a53232; } .stack .unknown { background:#667386; }
+    .filterbar { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
+    .filterbar input,.filterbar select { min-width:130px; background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px; }
+    .host-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr)); gap:10px; }
+    .host-card[open] { border-color:#476080; }
+    .host-card summary { cursor:pointer; list-style:none; }
+    .host-card summary::-webkit-details-marker { display:none; }
+    .host-summary { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 12px; align-items:center; }
+    .host-tags { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+    .badge { display:inline-block; border:1px solid var(--line); border-radius:12px; padding:2px 8px; font-size:11px; }
+    .badge.down { color:var(--bad); } .badge.degraded { color:var(--warn); }
+    .badge.unknown { color:var(--unknown); } .badge.healthy { color:var(--good); }
+    .table-wrap { max-width:100%; overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; }
+    th,td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:left; vertical-align:top; font-size:12px; overflow-wrap:anywhere; }
+    th { color:var(--muted); font-size:10px; text-transform:uppercase; }
+    td a, a { color:var(--blue); }
+    .row-detail { margin-top:5px; }
+    .row-detail summary { color:var(--blue); cursor:pointer; }
+    .row-detail pre { max-width:100%; overflow-wrap:anywhere; white-space:pre-wrap; font-size:11px; }
+    .empty { color:var(--muted); font-style:italic; padding:10px 2px; }
+    .show-more { margin-top:8px; }
+    .show-more button { padding:5px 9px; border:1px solid var(--line); border-radius:5px; background:#192336; color:var(--ink); cursor:pointer; }
+    dialog { width:min(900px,95vw); max-height:85vh; overflow:auto; background:#101725; color:var(--ink); border:1px solid var(--line); border-radius:9px; }
+    dialog::backdrop { background:#000b; }
+    .close-row { display:flex; justify-content:space-between; align-items:center; position:sticky; top:-1px; background:#101725; padding:5px 0; }
+    @media(max-width:850px) { .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); } .facts,.two { grid-template-columns:1fr 1fr; } }
+    @media(max-width:520px) { .facts,.two { grid-template-columns:1fr; } .group-row { grid-template-columns:1fr; gap:3px; } }
+    @media print {
+      body { background:#fff!important; color:#111!important; }
+      .top-nav,.toolbar,.filterbar,.show-more,dialog { display:none!important; }
+      .page { max-width:none; margin:0; padding:0; }
+      .fact,.panel,.host-card { color:#111!important; background:#fff!important; border-color:#aaa!important; break-inside:avoid; }
+      .host-card:not([open]) > :not(summary) { display:none!important; }
+      .host-card summary { color:#111!important; }
+      .muted,.note,.host-tags { color:#444!important; }
+      th,td { color:#111!important; border-color:#bbb!important; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="top-nav">
+    <a href="/">Dashboard</a><a href="/alerts.html">Alerts</a><a href="/logs.html">Logs</a>
+    <a class="active" href="/reports.html">Reports</a><a href="/archive.html">Archive</a>
+  </nav>
+  <div class="toolbar">
+    <label>Period <select id="rangeSel"><option value="7d">7 days</option><option value="30d" selected>30 days</option><option value="90d">90 days</option><option value="180d">180 days</option><option value="365d">365 days</option><option value="this_month">This month</option><option value="last_month">Last month</option></select></label>
+    <button id="refreshBtn">Refresh</button><button id="printBtn">Print</button>
+    <span class="spacer"></span><span id="generated" class="muted"></span>
+  </div>
+  <main class="page">
+    <header class="head"><div class="muted">Platform operations · <span id="periodLabel"></span></div><h1>Operational Health</h1>
+      <div id="verdict" class="verdict" aria-live="polite">Loading health summary…</div>
+      <div id="topIssues" class="note"></div>
+    </header>
+    <section aria-labelledby="summaryTitle"><h2 id="summaryTitle">At a glance</h2>
+      <div id="stateTiles" class="tiles"></div>
+      <div class="facts" id="summaryFacts"></div>
+      <div class="panel" style="margin-top:12px"><h3>Health by group</h3><div class="note">Select a segment to list entities in that state. Unknown means no recent data; not applicable means the metric or entity does not exist on this system. Neither is healthy.</div><div id="groupBars" class="group-bars"></div></div>
+    </section>
+    <section aria-labelledby="exceptionsTitle"><h2 id="exceptionsTitle">Exceptions by host</h2>
+      <div class="filterbar">
+        <label>State <select id="stateFilter"><option value="">All exceptions</option><option>down</option><option>degraded</option><option>unknown</option></select></label>
+        <label>Host <select id="hostFilter"><option value="">All hosts</option></select></label>
+        <label>Kind <select id="kindFilter"><option value="">All kinds</option></select></label>
+        <label>Tag <input id="tagFilter" type="search" placeholder="role/env/owner=value"></label>
+        <label>Search <input id="textFilter" type="search" placeholder="Host, metric, reason"></label>
+        <label><input id="changedFilter" type="checkbox"> Changed in 24 h</label>
+      </div>
+      <div id="healthyHosts" class="note"></div><div id="hostCards" class="host-grid"></div>
+      <div id="sharedCards" class="host-grid" style="margin-top:10px"></div>
+    </section>
+    <section class="two">
+      <div class="panel"><h2>Availability</h2><div id="availability"></div></div>
+      <div class="panel"><h2>Capacity and trend</h2><div id="capacity"></div></div>
+    </section>
+    <section class="two">
+      <div class="panel"><h2>Blind spots</h2><div id="blindSpots"></div></div>
+      <div class="panel"><h2>Anomalies</h2><div id="anomalies"></div></div>
+    </section>
+    <section class="two">
+      <div class="panel"><h2>Inventory changes</h2><div id="inventory"></div></div>
+      <div class="panel"><h2>Delivery effectiveness</h2><div id="delivery"></div></div>
+    </section>
+    <section class="panel"><h2>Pipeline health</h2><div id="pipeline"></div></section>
+    <section id="hostDetail" class="panel" hidden><h2>Host detail</h2><div id="hostDetailBody"></div>
+      <div class="chart"><canvas id="hostChart" aria-label="CPU, memory, and disk history"></canvas></div>
+    </section>
+    <dialog id="stateDialog"><div class="close-row"><h2 id="stateDialogTitle">Entities</h2><button id="closeDialog">Close</button></div><div id="stateDialogBody"></div></dialog>
+    <section class="note" style="margin-top:22px">
+      <b>Definitions:</b> 3 consecutive breach samples change state; 5 better samples recover it. Missing/stale data is unknown; not applicable is explicit. Availability shows measured coverage and excludes maintenance. Health score is the transparent fraction of expected entities healthy; unknown entities never add to its numerator.
+    </section>
+  </main>
+  <script src="/health.js"></script>
+</body>
+</html>

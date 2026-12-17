@@ -5,10 +5,14 @@
 import xml.etree.ElementTree as ET
 import os
 import logging
+import math
 import psutil
 import socket
 import threading
 import tempfile
+from datetime import datetime, timezone
+
+import health_store
 
 logging.basicConfig(level=logging.INFO)
 
@@ -103,6 +107,40 @@ def update_client_stats_xml(system_id, given_name, cpu_total, cpu_cores,
             except Exception:
                 pass
 
+def _metric_number(value):
+    try:
+        number = float(str(value).strip().rstrip('%'))
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _store_health_samples(system_id, given_name, source_ip, cpu_total,
+                          ram_attribs, disk_attribs, service_stats):
+    name = given_name or system_id or source_ip
+    tags = {'source': 'watcher'}
+    metrics = {'heartbeat_state': 'up'}
+    sampled_at = datetime.now(timezone.utc)
+    for code, raw in (
+        ('cpu_usage', cpu_total),
+        ('memory_usage', (ram_attribs or {}).get('Percentage')),
+        ('disk_usage', (disk_attribs or {}).get('Percentage')),
+    ):
+        value = _metric_number(raw)
+        if value is not None:
+            metrics[code] = value
+    records = [{
+        'kind': 'host', 'name': name, 'host': source_ip, 'tags': tags,
+        'metrics': metrics, 'sampled_at': sampled_at, 'source': 'watcher',
+    }]
+    for service_name, status in (service_stats or {}).items():
+        records.append({
+            'kind': 'service', 'name': service_name, 'host': name, 'tags': {'source': 'watcher'},
+            'metrics': {'service_state': status}, 'sampled_at': sampled_at, 'source': 'watcher',
+        })
+    health_store.record_entities_samples(records)
+
+
 def start_server():
     server_ip = '0.0.0.0'
     server_port = 51780
@@ -159,6 +197,11 @@ def start_server():
                     with file_lock:
                         update_client_stats_xml(system_id, given_name, cpu_total, cpu_cores,
                                                 ram_attribs, disk_attribs, service_stats)
+                    try:
+                        _store_health_samples(system_id, given_name, client_address[0],
+                                              cpu_total, ram_attribs, disk_attribs, service_stats)
+                    except Exception:
+                        logging.exception("Could not persist normalized health samples")
                 except Exception as e:
                     logging.error(f"Error updating ClientStats.xml: {e}")
             else:

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chronicler • Operational Health</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/dashboard.css">
+  <style>
+    :root { --bg:#0f1521; --line:#1c2434; --ink:#d6e3f3; --muted:#8a94a6; --head:#c8dff5; --good:#7ecb7e; --warn:#ffd66e; --bad:#ff7b7b; --info:#6ea8fe; }
+    .toolbar { display:flex; gap:9px; padding:10px 14px; background:#0b0f14; border-bottom:1px solid var(--line); align-items:center; flex-wrap:wrap; }
+    .toolbar select,.toolbar input,.toolbar button { padding:7px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); font-size:13px; }
+    .toolbar button { cursor:pointer; background:#1c2434; border-color:#2a3550; }
+    .toolbar button.primary { background:#1a3a5c; border-color:#2a5a8c; }
+    .toolbar .sp { flex:1; }
+    #customRange { display:none; align-items:center; gap:5px; }
+    .page { max-width:1300px; margin:16px auto 40px; padding:0 14px; color:var(--ink); }
+    .head { border-bottom:2px solid #2a5a8c; padding-bottom:10px; margin-bottom:14px; }
+    .head h1 { margin:2px 0 4px; font-size:26px; color:var(--head); }
+    .meta,.note { color:var(--muted); font-size:12px; line-height:1.55; }
+    .page h2 { font-size:15px; color:var(--head); margin:22px 0 8px; text-transform:uppercase; letter-spacing:.05em; }
+    .cards { display:grid; grid-template-columns:repeat(6,1fr); gap:9px; }
+    .card { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:9px 11px; }
+    .card label { display:block; font-size:10px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
+    .card strong { display:block; font-size:23px; color:var(--head); margin-top:3px; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    .chart { height:260px; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; }
+    table.rp { width:100%; border-collapse:collapse; background:var(--bg); border:1px solid var(--line); }
+    table.rp th,table.rp td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:left; font-size:13px; vertical-align:top; }
+    table.rp th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; white-space:nowrap; }
+    table.rp .n { text-align:right; font-variant-numeric:tabular-nums; }
+    table.rp a { color:var(--info); text-decoration:none; } table.rp a:hover { text-decoration:underline; }
+    .empty { color:var(--muted); font-style:italic; padding:10px; }
+    .banner { margin:8px 0; padding:9px 12px; border-radius:6px; font-size:13px; background:#2a0808; border:1px solid #8b1a1a; color:#ff9a9a; }
+    .status { display:inline-block; padding:2px 7px; border-radius:10px; background:#1c2434; font-size:11px; }
+    .status.healthy { color:var(--good); } .status.degraded { color:var(--warn); }
+    .status.down { color:var(--bad); } .status.unknown { color:var(--muted); }
+    .method { color:var(--muted); font-size:12px; line-height:1.6; border-top:1px solid var(--line); margin-top:26px; padding-top:10px; }
+    #customRange input { width:140px; }
+    @media(max-width:1000px) { .cards { grid-template-columns:repeat(3,1fr); } .grid2 { grid-template-columns:1fr; } }
+    @media(max-width:600px) { .cards { grid-template-columns:repeat(2,1fr); } }
+    @media print {
+      :root { --bg:#fff; --line:#d5dbe6; --ink:#1b2433; --muted:#5a6678; --head:#0f2a4a; }
+      body { background:#fff!important; color:#1b2433!important; } .top-nav,.toolbar { display:none!important; }
+      .page { max-width:none; margin:0; padding:0; } .card,table.rp,.chart { background:#fff!important; }
+      section,table.rp tr { break-inside:avoid; } @page { margin:14mm; }
+    }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <nav class="top-nav">
+    <a href="/">Dashboard</a><a href="/alerts.html">Alerts</a><a href="/logs.html">Logs</a>
+    <a class="active" href="/reports.html">Reports</a><a href="/archive.html">Archive</a>
+  </nav>
+  <section class="toolbar">
+    <label>Period
+      <select id="rangeSel">
+        <option value="7d">Last 7 days</option><option value="30d" selected>Last 30 days</option>
+        <option value="90d">Last 90 days</option><option value="180d">Last 180 days</option>
+        <option value="365d">Last 365 days</option><option value="this_month">This month so far</option>
+        <option value="last_month">Last month</option><option value="custom">Custom…</option>
+      </select>
+    </label>
+    <span id="customRange"><input type="date" id="fromD"> to <input type="date" id="toD"></span>
+    <button id="goBtn" class="primary">Update</button>
+    <label>Entity drill-down <select id="entitySel"><option value="">Select an entity…</option></select></label>
+    <span class="sp"></span><button id="printBtn">Print / save PDF</button>
+  </section>
+  <main class="page">
+    <div id="banner"></div>
+    <header class="head"><div class="meta">Platform operations</div><h1>Operational Health Report</h1>
+      <div id="period">Loading…</div><div class="meta" id="generated"></div></header>
+    <section><h2>Status summary</h2><div class="cards" id="summary"></div>
+      <div class="grid2"><div class="chart"><canvas id="statusChart"></canvas></div><div id="healthyGroups" class="note"></div></div>
+    </section>
+    <section class="grid2">
+      <div><h2>Exceptions now</h2><div class="note">Healthy entities collapse into group counts. Exceptions include unhealthy, flapping, silent, or recently recovered metrics.</div><div id="exceptions"></div></div>
+      <div><h2>Availability by group</h2><div class="note">Uptime is healthy / measured healthy, degraded and down intervals. Measurement coverage is shown separately; maintenance is excluded.</div><div id="availability"></div></div>
+    </section>
+    <section class="grid2">
+      <div><h2>Capacity and trend</h2><div class="note">Time to limit is an estimate based on a 14-day hourly trend; only populated with sufficient history.</div><div id="capacity"></div></div>
+      <div><h2>Seven-day anomalies</h2><div class="note">Reported when an hourly value is at least three standard deviations from the preceding 168-hour baseline.</div><div id="anomalies"></div></div>
+    </section>
+    <section class="grid2">
+      <div><h2>Blind spots</h2><div id="blindEntities"></div><h2>Silent log sources</h2><div id="blindLogs"></div></div>
+      <div><h2>Pipeline health</h2><div class="note">Pipeline measurements are ordinary health metrics. Missing readings remain unknown, not healthy.</div><div id="pipeline"></div></div>
+    </section>
+    <section class="grid2">
+      <div><h2>Inventory changes</h2><div id="inventory"></div></div>
+      <div><h2>Notification delivery effectiveness</h2><div id="delivery"></div></div>
+    </section>
+    <section id="drillSection" style="display:none">
+      <h2>Entity drill-down</h2><div id="entityMeta" class="note"></div>
+      <div class="chart"><canvas id="entityChart"></canvas></div>
+      <h2>State timeline</h2><div id="timeline"></div><h2>Metric history</h2><div id="metricHistory"></div>
+    </section>
+    <section class="method">
+      <b>State definitions.</b> Healthy means within warning limits; degraded means a warning threshold is breached; down means a critical threshold is breached.
+      An unhealthy transition takes three consecutive samples; recovery takes five consecutive better samples. Missing or stale data is unknown; unknown never counts as healthy.
+      Not applicable is explicit inventory metadata, not an inference from missing data. Availability excludes maintenance and reports its measured share; no measured data means “not evaluated.”
+      Capacity extrapolation is an estimate only and requires at least 336 hourly points. Anomalies compare with each metric's own preceding seven days.
+      This is a review report, not a safety net: evaluator breaches also raise OpenSIEM alerts.
+    </section>
+  </main>
+  <script src="/health.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+[Unit]
+Description=OpenSIEM operational health roll-up and alert evaluator
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+User=agent
+WorkingDirectory=/opt/opensiem
+ExecStart=/usr/bin/python3 /opt/opensiem/health_aggregate.py
+Nice=10

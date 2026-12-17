@@ -1,0 +1,10 @@
+[Unit]
+Description=Run configured OpenSIEM server-side health probes
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+User=agent
+WorkingDirectory=/opt/opensiem
+ExecStart=/usr/bin/python3 /opt/opensiem/health_probe.py
+Nice=10

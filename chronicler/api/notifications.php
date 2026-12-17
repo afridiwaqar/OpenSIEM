@@ -72,12 +72,23 @@ try {
                 "UPDATE ui_notifications SET read_at = now()
                   WHERE id = ? AND user_id = ? AND read_at IS NULL"
             )->execute([$nid, $uid]);
+            $db->prepare(
+                "UPDATE notification_log n SET status = 'read', read_at = now()
+                  FROM ui_notifications u
+                 WHERE n.notification_id = u.id AND u.id = ? AND u.user_id = ? AND n.read_at IS NULL"
+            )->execute([$nid, $uid]);
             echo json_encode(['ok' => true]);
 
         } elseif ($action === 'mark_all_read') {
             $db->prepare(
                 "UPDATE ui_notifications SET read_at = now()
                   WHERE user_id = ? AND read_at IS NULL"
+            )->execute([$uid]);
+            $db->prepare(
+                "UPDATE notification_log n SET status = 'read', read_at = now()
+                  FROM ui_notifications u
+                 WHERE n.notification_id = u.id AND u.user_id = ? AND u.read_at IS NOT NULL
+                   AND n.read_at IS NULL"
             )->execute([$uid]);
             echo json_encode(['ok' => true]);
 
